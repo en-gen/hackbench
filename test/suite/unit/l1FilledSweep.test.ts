@@ -13,9 +13,12 @@ import {
   newRig,
   stepCase,
   stepFilled,
+  sweepFilled,
+  type CaseDriver,
   type DiffRun,
   type Fill,
 } from '../support/l1Differential'
+import type { InterpretResult } from '../../../src/rom/objectHandlers/interpret'
 import { KNOWN_FILLED, KNOWN_WIDE, driftShaped, tally } from '../support/l1AllowList'
 
 const SCREEN = 5
@@ -146,12 +149,14 @@ describe('a planted port that overwrites the page byte (#1107, #1445)', () => {
  * interpreter's copy of it k screens right (#655, #1107 comment 2).
  */
 const drifted = (leaf: number, obj: number, col: number, width: number, extra: number[] = []) => {
-  const cells: number[] = []
+  // [cell, [port tile, game tile]]: the port's block, and the game's copy of it k screens right.
+  const cells: [number, [number, number]][] = extra.map(k => [k, [0x41, 0x25]])
   for (let k = 1; k <= 3; k++) {
     const first = SCREEN * 16 + col
-    for (let i = 0; i < width; i++) cells.push(at(2 + k, first + i))
-    for (let i = 0; i < width; i++) cells.push(at(2 + k, first + i + 16 * k))
+    for (let i = 0; i < width; i++) cells.push([at(2 + k, first + i), [0x40 + i, 0x25]])
+    for (let i = 0; i < width; i++) cells.push([at(2 + k, first + i + 16 * k), [0x25, 0x40 + i]])
   }
+  cells.sort((a, b) => a[0] - b[0])
   return fresh({
     kind: 'extended',
     obj,
@@ -163,7 +168,8 @@ const drifted = (leaf: number, obj: number, col: number, width: number, extra: n
     ownScreenDiffers: true,
     writtenDiffers: true,
     portDigest: 'pp',
-    diffCells: [...cells, ...extra].sort((a, b) => a - b),
+    diffCells: cells.map(c => c[0]),
+    diffTiles: cells.map(c => c[1]),
   })
 }
 
@@ -177,7 +183,24 @@ describe('driftShaped', () => {
     off.diffCells = off.diffCells!.map(k => (k >> 16 === 4 && k % 0x10000 > 100 ? k + 16 : k))
     expect(driftShaped(off)).toBe(false)
     expect(driftShaped(fresh({ diffCells: [] }))).toBe(false)
-    expect(driftShaped(fresh({ diffCells: [at(2, 90), at(2, 106)] }))).toBe(false)
+    const startRow = {
+      diffCells: [at(2, 90), at(2, 106)],
+      diffTiles: [
+        [0x41, 0x25],
+        [0x25, 0x41],
+      ],
+    }
+    expect(driftShaped(fresh(startRow as Partial<DiffRun>))).toBe(false)
+  })
+  it('refuses a wrong tile inside the drift cells: drift copies the row, it does not only move it', () => {
+    const wrong = drifted(0x0deabf, 0x49, 10, 6)
+    const i = wrong.diffCells!.indexOf(at(4, 90 + 32 + 2))
+    wrong.diffTiles![i] = [0x25, 0x77]
+    expect(driftShaped(wrong)).toBe(false)
+    expect(notAbsorbed(tally([wrong], name, KNOWN_WIDE, []).unexpected)).toHaveLength(1)
+    const noTiles = drifted(0x0deabf, 0x49, 10, 6)
+    delete noTiles.diffTiles
+    expect(driftShaped(noTiles)).toBe(false)
   })
 })
 
@@ -287,5 +310,75 @@ describe('the filled rows absorb only the page-byte cause, at the cells named (#
     expect(KNOWN_FILLED).toHaveLength(10)
     for (const fill of FILLS)
       expect(KNOWN_FILLED.filter(k => String(k.why).endsWith(`${fill} fill`))).toHaveLength(5)
+  })
+})
+
+describe('review witnesses (#1445): each guard of the filled verdict', () => {
+  const pageWrite = (row: number, col: number, v: number) => ({
+    addr: lowWrite(row, col, 0).addr + 0x10000,
+    value: v,
+  })
+  it('H1: the interpreter writing its own page 1 over page 0 is not a page overwrite', () => {
+    const run = fresh()
+    const writes = [lowWrite(3, COL, TILE), pageWrite(3, COL, 0x01)]
+    stepFilled(newFilledRig('page1'), run, { writes, refusal: null }, g => (g[3][COL] = 0x041))
+    expect(run.differs).toBe(true)
+    expect(run.pageOverwritten).toBe(false)
+  })
+  it('H2b: a wrong low byte with page 0 is not a page overwrite, so no any-cells row absorbs it', () => {
+    const run = fresh({ leaf: 0x0da7c1, top: 0x0da7c1 })
+    stepFilled(
+      newFilledRig('page1'),
+      run,
+      { writes: [lowWrite(3, COL, TILE)], refusal: null },
+      g => (g[3][COL] = 0x042),
+    )
+    expect(run.diffTiles).toEqual([[0x042, 0x141]])
+    expect(run.pageOverwritten).toBe(false)
+    expect(notAbsorbed(tally([run], name, KNOWN_FILLED, []).unexpected)).toHaveLength(1)
+  })
+
+  /** A handler that bumps the low byte already in its cell: both sides must read the fill. */
+  const bump: CaseDriver = {
+    interpret: (_c, _x, _y, seed) =>
+      ({
+        writes: [lowWrite(3, COL, ((seed(lowWrite(3, COL, 0).addr) ?? 0x25) + 1) & 0xff)],
+        refusal: null,
+        dispatches: [0x0daaaa],
+      }) as unknown as InterpretResult,
+    expand: g => (g[3][COL] = (g[3][COL] & ~0xff) | ((g[3][COL] + 1) & 0xff)),
+  }
+  const blankOf = () => [fresh({ col: 5, row: 3, differs: false, writtenDiffers: false })]
+  it('sweepFilled hands the interpreter the fill through its seed', () => {
+    expect(fillTile('random', 3, COL) & 0xff).not.toBe(0x25)
+    for (const fill of FILLS) {
+      const [run] = sweepFilled(null, blankOf(), fill, bump)
+      expect([run.fill, run.differs], fill).toEqual([fill, false])
+    }
+  })
+  it('sweepFilled refuses a blank run that differs but has no cells (a sweep without { cells })', () => {
+    const b = [fresh({ differs: true, writtenDiffers: true })]
+    expect(() => sweepFilled(null, b, 'page1', bump)).toThrow(/no diffCells/)
+  })
+  it('a blank run lists cells whose written maps differ, so a $25 the port alone writes is not new', () => {
+    const blank = fresh()
+    const rig = newRig(true)
+    stepCase(rig, blank, { writes: [], refusal: null }, g => (g[3][COL] = 0x25))
+    expect([blank.differs, blank.writtenDiffers]).toEqual([false, true])
+    expect(blank.diffCells).toEqual([at(3, COL)])
+    const filled = (cells?: number[]) => {
+      const run = fresh()
+      const write25 = (g: number[][]) => (g[3][COL] = 0x025)
+      stepFilled(newFilledRig('page1'), run, { writes: [], refusal: null }, write25, cells)
+      return run.differs
+    }
+    expect(filled(blank.diffCells)).toBe(false)
+    expect(filled()).toBe(true)
+  })
+  it('a rig without cells records none (the blank corpus test pays for no scan)', () => {
+    const run = fresh()
+    stepCase(newRig(), run, { writes: [], refusal: null }, g => (g[3][COL] = 0x41))
+    expect(run.differs).toBe(true)
+    expect(run.diffCells).toBeUndefined()
   })
 })

@@ -16,7 +16,10 @@
  * disagreement rows is compared, not pinned.
  *
  * To regenerate after a deliberate change, run the corpus test and copy the
- * `actual` side of the failing diff.
+ * `actual` side of the failing diff. A moved digest needs its cause explained
+ * (in the commit and the row), not only a new pin: under a broad predicate
+ * (driftShaped, and the filled rows that take any cells) the digests are what
+ * catch a second fault landing in the same cases.
  */
 import { createHash } from 'node:crypto'
 import { hex6, type DiffRun, type Fill } from './l1Differential'
@@ -123,22 +126,29 @@ export const KNOWN_DISAGREEMENTS: Known[] = [
  * The drift shape, read off the differing cells: on each row below the start
  * row, the cells split into a block and the same block (row - start) screens
  * right. That is the port's row where the object was placed and the game's row
- * after every earlier row moved it one screen on (DRIFT). Any other cell, a
- * different shift, or a difference on the start row breaks the shape.
+ * after every earlier row moved it one screen on (DRIFT). It is a copy, not
+ * only a shape: each tile the port drew in the block is the tile the game drew
+ * at the shifted cell. Any other cell, a different shift or tile, or a
+ * difference on the start row breaks it.
  */
 export function driftShaped(r: DiffRun): boolean {
-  const byRow = new Map<number, number[]>()
-  for (const k of r.diffCells ?? []) {
+  const cells = r.diffCells ?? []
+  const tiles = r.diffTiles
+  if (cells.length === 0 || tiles?.length !== cells.length) return false
+  const byRow = new Map<number, [number, number, number][]>()
+  cells.forEach((k, i) => {
     const row = Math.floor(k / 0x10000)
-    byRow.set(row, [...(byRow.get(row) ?? []), k % 0x10000])
-  }
-  if (byRow.size === 0) return false
-  for (const [row, cols] of byRow) {
+    byRow.set(row, [...(byRow.get(row) ?? []), [k % 0x10000, ...tiles[i]]])
+  })
+  for (const [row, cs] of byRow) {
     const shift = 16 * (row - r.row)
-    const half = cols.length / 2
+    const half = cs.length / 2
     if (shift <= 0 || !Number.isInteger(half)) return false
-    const sorted = [...cols].sort((a, b) => a - b)
-    for (let i = 0; i < half; i++) if (sorted[i + half] !== sorted[i] + shift) return false
+    const sorted = [...cs].sort((a, b) => a[0] - b[0])
+    for (let i = 0; i < half; i++) {
+      const [[col, port], [moved, , game]] = [sorted[i], sorted[i + half]]
+      if (moved !== col + shift || port !== game) return false
+    }
   }
   return true
 }
@@ -190,6 +200,8 @@ const FILLED_CAUSES: FilledCause[] = [
   [0x0db7aa, oneCell(0, 1), 'bank_0D.asm:4013-4034', [768, 768, 'f274402f84', 'ba6f9580bd'], [330, 330, '0c07f2dc9e', 'dc0be538e5']],
   // One cell, the first slope cell.
   [0x0db863, oneCell(0, 0), 'first slope cell, bank_0D.asm:4108-4129', [723, 723, '7f3a7bbcbe', 'e257162753'], [418, 418, '737b908950', '55bb92a76e']],
+  // Any cells, but still only page-byte differences: pageOverwritten requires the port's low byte to equal the game's
+  // (the interpreter's) in every new cell, so a wrong tile is not absorbed; the digests catch a changed page pattern.
   [0x0da7c1, anyCells, 'bank_0D.asm:1762-1778', [3, 3, '770f558c6f', '2a40edff2d'], [3, 3, '770f558c6f', '2a40edff2d']],
   [0x0dbadc, anyCells, 'bank_0D.asm:4433-4470', [584, 584, '02fab913dc', '96a18f1ab7'], [584, 584, '02fab913dc', '96a18f1ab7']],
 ]
