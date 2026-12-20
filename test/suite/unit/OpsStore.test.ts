@@ -688,7 +688,10 @@ describe('OpsStore redo area', () => {
       ['a BOM', () => '\uFEFF' + A()],
       [
         'reordered keys',
-        () => JSON.stringify({ ops: layer('A').ops, label: layer('A').label, id: 'A' }),
+        () => {
+          const l = layer('A')
+          return JSON.stringify({ ops: 'ops' in l ? l.ops : [], label: l.label, id: 'A' })
+        },
       ],
       ['trailing whitespace', () => A() + '\n\n  '],
     ])(
@@ -826,6 +829,57 @@ describe('OpsStore redo area', () => {
       } finally {
         now.mockRestore()
       }
+    })
+
+    // Cannot be red on the real code: the mutant that drops the key-count check in sameJson
+    // makes an applied-subset-of-redo pair compare equal.
+    it('keeps a redo copy that is a strict superset of the applied layer', () => {
+      appendLayer(tmp, layer('A'))
+      const file = putRedo(JSON.stringify({ ...layer('A'), kind: 'ops', chars: [] }))
+      expect([...dropRedoDuplicates(tmp, new Set(['A']))]).toEqual(['A'])
+      expect(fs.existsSync(file)).toBe(false)
+      expect(keptDirs()).toHaveLength(1)
+    })
+
+    // Same mutant story: without the Array.isArray check, [X] and {"0": X} compare equal.
+    it('keeps a redo copy whose ops object has the applied array as its only index keys', () => {
+      appendLayer(tmp, layer('A'))
+      const l = layer('A')
+      const x = 'ops' in l ? l.ops[0] : undefined
+      const file = putRedo(JSON.stringify({ id: 'A', label: l.label, ops: { '0': x } }))
+      dropRedoDuplicates(tmp, new Set(['A']))
+      expect(fs.existsSync(file)).toBe(false)
+      expect(keptDirs()).toHaveLength(1)
+    })
+
+    it('ignores an empty redo.kept folder left by a crash, and never deletes it', () => {
+      appendLayer(tmp, layer('A'))
+      pushRedoLayer(tmp, layer('R'))
+      const empty = path.join(tmp, OPS_DIR, 'redo.kept.0000.json-4242-0abcdef')
+      fs.mkdirSync(empty)
+      const stamp = opsStamp(tmp)
+      expect(loadLayers(tmp).map(l => l.id)).toEqual(['A'])
+      expect(loadRedoLayers(tmp).map(l => l.id)).toEqual(['R'])
+      sweepRedoAsides(tmp)
+      expect(opsStamp(tmp)).toEqual(stamp)
+      expect(fs.existsSync(empty)).toBe(true)
+      expect(fs.readdirSync(empty)).toEqual([])
+    })
+
+    it('treats a comparison that throws on pathological nesting as not the same: kept, nothing deleted', () => {
+      appendLayer(tmp, layer('A'))
+      const depth = 200_000
+      const deep = '['.repeat(depth) + ']'.repeat(depth)
+      const text = `{"id":"A","label":"deep","ops":[],"deep":${deep}}`
+      const applied = path.join(tmp, OPS_DIR, '0000.json')
+      fs.writeFileSync(applied, text)
+      const file = putRedo(text)
+      expect([...dropRedoDuplicates(tmp, new Set(['A']))]).toEqual(['A'])
+      expect(fs.existsSync(applied)).toBe(true)
+      expect(fs.existsSync(file)).toBe(false)
+      const kept = keptDirs()
+      expect(kept).toHaveLength(1)
+      expect(fs.existsSync(path.join(tmp, OPS_DIR, kept[0], '0000.json'))).toBe(true)
     })
 
     it('does nothing for an id that is not applied, whatever else is in redo', () => {

@@ -529,6 +529,15 @@ function sameJson(a: unknown, b: unknown): boolean {
   )
 }
 
+/** sameJson, where a throw (a pathologically nested pair overflows the stack) means "not the same". */
+function provenSame(a: unknown, b: unknown): boolean {
+  try {
+    return sameJson(a, b)
+  } catch {
+    return false
+  }
+}
+
 /**
  * Moves a redo file into its own new `redo.kept.<name>-<pid>-<time>` folder
  * under `ops/`, by one rename (never copy then delete). The folder is created
@@ -603,7 +612,7 @@ export function dropRedoDuplicates(
     const id = parsed?.id
     if (parsed === undefined || typeof id !== 'string' || !appliedIds.has(id)) continue
     hidden.add(id)
-    if (appliedLayers.get(id)?.some(l => sameJson(l, parsed))) {
+    if (appliedLayers.get(id)?.some(l => provenSame(l, parsed))) {
       try {
         fs.unlinkSync(file)
       } catch {

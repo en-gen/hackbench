@@ -149,10 +149,17 @@ if all of them appear there, it is stale and can be deleted.
 A redo copy found next to an applied layer with the same id is the same layer
 when its PARSED content equals the applied file's (the JSON values, so line
 endings, a BOM, key order and trailing whitespace do not matter); only then is
-it deleted. A same-id copy with different content, or one that fails to parse
-or validate on either side, is never deleted and never offered as a redo: it is
+it deleted. "Parsed equal" means values the JSON parser reads identically, so `1` and
+`1.0` are the same layer. A comparison that throws (a pathologically nested pair
+overflowing the stack) counts as not the same. A redo file that is not JSON has
+no id: it stays in `ops/redo/` and is offered as an unreadable redo (an edit
+sets the redo folder aside and drops it). Only valid JSON with the id of an
+applied layer that fails validation or differs from every applied copy is never
+deleted and never offered as a redo: it is
 moved by one rename into its own `ops/redo.kept.<name>-<pid>-<time>` folder
-(created exclusively, so an earlier kept copy is never replaced). If the move
+(created exclusively, so an earlier kept copy is never replaced). An empty
+`redo.kept.*` folder left by a crash between the mkdir and the rename is
+harmless: it is ignored and never deleted. If the move
 fails the file stays in `ops/redo/` and is hidden from the redo stack in memory
 for that read. Load, the stamp and the open sweep ignore `redo.kept.*` folders,
 and nothing deletes them. To recover a kept copy by hand, rename the file inside
@@ -163,7 +170,7 @@ Known cost: a slow read parses each layer file twice (once to load, once for
 the id check); PR 2 (#1442) removes the second parse.
 
 Evidence scope: unit tests with injected failures (a mocked `fs` throwing at
-chosen calls), temp directories, one machine. A real power cut, a different
+chosen calls), temp directories, one machine, Windows. A real power cut, a different
 filesystem, or a second process editing at the same instant is not tested.
 
 File names are numeric: the next one is one past the highest on disk (a gap
