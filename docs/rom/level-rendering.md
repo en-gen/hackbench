@@ -304,14 +304,22 @@ columns 10 to 14, `$90` at column 14; `WIDE_PLACEMENTS`, allow-list
 two filled grids, a page 1 fill and a seeded random fill of page 0 and page 1
 tiles, with both sides starting on the same tiles. A difference counts there
 only when its cell does not already differ in the blank run of the same case,
-so the blank rows keep their meaning. Each filled row names the page-byte
-cause and the cells it covers (`KNOWN_FILLED`, #1107). Vanilla, one machine,
-2026-12-20: the wide runs differ on 8 of 8 blank cases (all drift) and add
-nothing on the fills. The filled runs add 2,846 cases on the page 1 fill and
-2,103 on the random fill, all with the port writing page 0 where the game
-writes only the low byte, in `CODE_0DB9C0`, `0DB7AA`, `0DB863`, `0DA7C1` and
-`0DBADC`. The fills hold pages 0 and 1 only, so the lost high page bits of
-`0DBA4C` and `0DDF3A` (#1107) cannot show.
+so the blank rows keep their meaning. The cost of that rule: a cell that
+already differs on the blank grid hides any filled difference in the same
+cell. The adversarial review of this change counted 7,251 cases per fill whose
+blank run differs and which add no new cell; a fault confined to those cells
+is not seen here. Each filled row names the page-byte cause and the cells it
+covers (`KNOWN_FILLED`, #1107). Vanilla, one machine, 2026-12-20: the wide
+runs differ on 8 of 8 blank cases (all drift, each tile copied a screen right
+per row) and add nothing on the fills. The filled runs add 2,846 cases with a
+new cell on the page 1 fill and 2,103 on the random fill, all with the port
+writing page 0 where the game writes only the low byte, in `CODE_0DB9C0`,
+`0DB7AA`, `0DB863`, `0DA7C1` and `0DBADC`. These are not the 4,524 and 2,713
+of the 2026-12-18 design review (#1445, #1107): that run counted differences
+over a filtered set of 38,406 cases with its own fills and without the
+blank-cell rule, so the two count different sets. The fills hold pages 0 and
+1 only, so the lost high page bits of `0DBA4C` and `0DDF3A` (#1107 item 2)
+cannot be seen.
 
 ---
 
