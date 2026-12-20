@@ -23,6 +23,7 @@ import { drawnParts, Machine, RAM, runOnce } from '../../../../src/rom/sprites/i
 import { shellLoad } from '../../../../src/rom/sprites/ShellSprites'
 import { withSeed } from '../../../../src/rom/sprites/interp/SpriteSeed'
 import type { LevelSprite } from '../../../../src/rom/LevelParser'
+import type { DataBanks } from '../../../../src/rom/DataBanks'
 import {
   drawSprites,
   joinReasons,
@@ -633,6 +634,7 @@ describe('mapSpriteFrames: the parent fallback routes as the map does (#1011)', 
     const inputs = { vram, colors: COLORS, isVertical: false, screenCount: 2 }
     return {
       bytes,
+      inputs,
       cache: new L1ModelCache(() => ({ ok: true, inputs }) as never),
       rom,
       pointer,
@@ -718,5 +720,78 @@ describe('mapSpriteFrames: the parent fallback routes as the map does (#1011)', 
       const then = mapSpriteFrames(plain.cache, bytes, path, 0x104, 1) as { reason?: string }
       expect(then.reason === 'ridesWith', `${step}, map first`).toBe(rides)
     }
+  })
+
+  // A hand edit to meta/data-banks.json keeps the same bytes array (project-server.ts `located` calls useBanks), and
+  // L1ModelCache.useBanks drops those bytes' models; the map's reply and its frames must follow, not answer from before.
+  describe('a data-bank edit on the same bytes', () => {
+    const banks = (bank: number): DataBanks => ({ objectCode: { bank } })
+    /** A cache whose model depends on the banks: under bank $2D no sprite char is loaded, so the scanner draws nothing. */
+    const banked = () => {
+      const { bytes, inputs } = served(0)
+      let builds = 0
+      const cache = new L1ModelCache(rom => {
+        builds++
+        const moved = rom.rom.dataBanks?.objectCode?.bank === 0x2d
+        return { ok: true, inputs: { ...inputs, ...(moved ? { vram: { sp1: [] } } : {}) } } as never
+      })
+      return { bytes, cache, builds: () => builds }
+    }
+    const drawnBy = (r: ReturnType<typeof mapSprites>) =>
+      r.status === 'ok' ? r.sprites.find(s => s.index === 1)?.drawnBy : 'unavailable'
+    const reason = (r: unknown) => (r as { reason?: string }).reason
+    /** Bank $0D, the map loaded (its reply kept), then the hand edit to bank $2D on the same bytes. */
+    const edited = () => {
+      const { bytes, cache } = banked()
+      cache.useBanks(bytes, banks(0x0d))
+      expect(drawnBy(mapSprites(cache, bytes, 'x.sfc', 0x104))).toBe(0)
+      expect(reason(mapSpriteFrames(cache, bytes, 'x.sfc', 0x104, 1))).toBe('ridesWith')
+      cache.useBanks(bytes, banks(0x2d))
+      return { bytes, cache }
+    }
+
+    it('the control: a cache that only saw bank $2D has no parent for sprite 1', () => {
+      const { bytes, cache } = banked()
+      cache.useBanks(bytes, banks(0x2d))
+      expect(drawnBy(mapSprites(cache, bytes, 'x.sfc', 0x104))).toBeUndefined()
+      expect(reason(mapSpriteFrames(cache, bytes, 'x.sfc', 0x104, 1))).not.toBe('ridesWith')
+    })
+
+    it("the map's reply follows the banks", () => {
+      const { bytes, cache } = edited()
+      expect(drawnBy(mapSprites(cache, bytes, 'x.sfc', 0x104))).toBeUndefined()
+    })
+
+    it('the frames answer follows the banks', () => {
+      const { bytes, cache } = edited()
+      expect(reason(mapSpriteFrames(cache, bytes, 'x.sfc', 0x104, 1))).not.toBe('ridesWith')
+    })
+
+    // The planted defect: a reply cache blind to the banks (banksFor pinned to the first banks) answers from before
+    // the edit, which is what the two cases above would see, so they can go red.
+    it('planted: a reply cache that ignores the banks keeps the old answer', () => {
+      const { bytes, cache } = banked()
+      cache.useBanks(bytes, banks(0x0d))
+      const first = cache.banksFor(bytes)
+      vi.spyOn(cache, 'banksFor').mockReturnValue(first)
+      expect(drawnBy(mapSprites(cache, bytes, 'x.sfc', 0x104))).toBe(0)
+      cache.useBanks(bytes, banks(0x2d))
+      expect(drawnBy(mapSprites(cache, bytes, 'x.sfc', 0x104))).toBe(0)
+      expect(reason(mapSpriteFrames(cache, bytes, 'x.sfc', 0x104, 1))).toBe('ridesWith')
+    })
+
+    it('unchanged banks keep the reply: nothing is recomputed', () => {
+      const { bytes, cache, builds } = banked()
+      cache.useBanks(bytes, banks(0x0d))
+      const first = mapSprites(cache, bytes, 'x.sfc', 0x104)
+      cache.useBanks(bytes, banks(0x0d))
+      ran.length = 0
+      expect(mapSprites(cache, bytes, 'x.sfc', 0x104)).toBe(first)
+      expect(mapSpriteFrames(cache, bytes, 'x.sfc', 0x104, 1)).toMatchObject({
+        reason: 'ridesWith',
+      })
+      expect(ran.filter(id => id !== QUIET)).toEqual([])
+      expect(builds()).toBe(1)
+    })
   })
 })

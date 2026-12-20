@@ -563,8 +563,14 @@ export class L1ModelCache {
   /** A model was built with the banks in force then, so a hand edit to them drops the models of these bytes. */
   useBanks(bytes: Uint8Array, banks: DataBanks): void {
     const before = this.banks.get(bytes)
-    if (!before || JSON.stringify(before) !== JSON.stringify(banks)) this.byBytes.delete(bytes)
+    if (before && JSON.stringify(before) === JSON.stringify(banks)) return
+    this.byBytes.delete(bytes)
     this.banks.set(bytes, banks)
+  }
+
+  /** The banks in force for these bytes: a new object exactly when `useBanks` dropped their models, so a reply cache can key on it. */
+  banksFor(bytes: Uint8Array): DataBanks | undefined {
+    return this.banks.get(bytes)
   }
 
   get(bytes: Uint8Array, romPath: string, index: number, flags: SwitchFlagsDto): MapInputsResult {

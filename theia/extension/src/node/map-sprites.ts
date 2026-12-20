@@ -133,6 +133,7 @@ import type {
 } from '../common/project-protocol'
 import { RIDES_WITH_REASON } from '../common/project-protocol'
 import { screenTiles, unreadable, type L1ModelCache } from './map-screen'
+import type { DataBanks } from '../../../../src/rom/DataBanks'
 
 const TILE = 16
 const NO_FLAGS: SwitchFlagsDto = { yellow: false, green: false, red: false, blue: false }
@@ -1293,13 +1294,16 @@ export function spriteLayer(
 }
 
 /**
- * Replies per working-copy bytes and map: running every sprite's 64
- * passes takes a moment, and the working copy hands out new bytes after each
- * edit, so nothing here needs invalidating.
+ * Replies per working-copy bytes and map: running every sprite's 64 passes takes a moment. A ROM edit, undo or redo
+ * hands out new bytes, but a hand edit to the project's data banks keeps the same array and only drops its models
+ * (L1ModelCache.useBanks), so the replies are kept with the banks they were computed under and dropped when those change.
  */
 /** Replies kept per working-copy bytes: each holds every sprite's bitmap, so a whole ROM's maps are not. */
 const REPLIES_PER_BYTES = 8
-const replies = new WeakMap<Uint8Array, Map<number, ReturnType<typeof compute>>>()
+const replies = new WeakMap<
+  Uint8Array,
+  { banks: DataBanks | undefined; byMap: Map<number, ReturnType<typeof compute>> }
+>()
 
 /** A map's sprites from the working copy's bytes, over the same model as its screens. */
 export function mapSprites(
@@ -1308,8 +1312,10 @@ export function mapSprites(
   romPath: string,
   index: number,
 ): ReturnType<typeof compute> {
-  let byMap = replies.get(bytes)
-  if (!byMap) replies.set(bytes, (byMap = new Map()))
+  const banks = cache.banksFor(bytes)
+  let kept = replies.get(bytes)
+  if (!kept || kept.banks !== banks) replies.set(bytes, (kept = { banks, byMap: new Map() }))
+  const { byMap } = kept
   let r = byMap.get(index)
   if (r) {
     // LRU: a hit moves the map to the newest end.
