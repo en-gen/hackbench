@@ -33,7 +33,7 @@ const COLLISION = 'collision cannot be worked out for this map on this ROM.'
 const broken = () => new L1ModelCache(() => ({ ok: false, reason: 'planted: read past $05:8000' }))
 // A model that builds (the real cache returns ok:false for bytes that are no ROM), so each
 // function gets past `cache.get` and a failure after it lands in its own catch.
-const built = () => ({ get: () => ({ ok: true, inputs: inputs(hGrid(2), false, 2) }) }) as unknown as L1ModelCache // prettier-ignore
+const built = () => ({ get: () => ({ ok: true, inputs: inputs(hGrid(2), false, 2) }), banksFor: () => undefined }) as unknown as L1ModelCache // prettier-ignore
 const fresh = () => new Uint8Array(0x80000)
 const loRom = () => {
   const b = fresh()
@@ -53,7 +53,7 @@ describe('a map whose model cannot be built (#967)', () => {
 describe('one place words the refusal (#967)', () => {
   // A cache that refuses with a sentence no caller knows: every caller must pass it through.
   const SENTINEL = 'SENTINEL: worded by the cache only.'
-  const stub = { get: () => ({ ok: false, reason: SENTINEL, detail: 'raw' }) } as unknown as L1ModelCache // prettier-ignore
+  const stub = { get: () => ({ ok: false, reason: SENTINEL, detail: 'raw' }), banksFor: () => undefined } as unknown as L1ModelCache // prettier-ignore
   const art = { yellow: { reason: 'y' }, green: { reason: 'g' }, red: { reason: 'r' }, blue: { reason: 'b' } } // prettier-ignore
   const reasonOf = (r: unknown) => (r as { reason: string }).reason
   it('sprites', () => expect(reasonOf(mapSprites(stub, bytes, 'x.sfc', 5))).toBe(SENTINEL))

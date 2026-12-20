@@ -189,7 +189,7 @@ describe.skipIf(!theiaInstalled)('ProjectServiceImpl.mapDetails - wiring', () =>
       const tiles = [undefined, undefined, tile(2, [sub(5), sub(5), sub(5), sub(5)])]
       const model = { ...inputs(hGrid(2), false, 2), l2: { ok: true as const, l2: { kind: 'image' as const, grid: [], plane, tiles, dy: 0 } } } // prettier-ignore
       const asked: unknown[][] = []
-      s.screens = { useBanks: () => undefined, get: (_bytes: unknown, _rom: unknown, index: number, flags: unknown) => (asked.push([index, flags]), { ok: true, inputs: model }) } // prettier-ignore
+      s.screens = { useBanks: () => undefined, banksFor: () => undefined, get: (_bytes: unknown, _rom: unknown, index: number, flags: unknown) => (asked.push([index, flags]), { ok: true, inputs: model }) } // prettier-ignore
 
       const flags = { green: true, yellow: false, blue: true, red: false }
       const off = { blue: false, silver: false, onOff: false }
