@@ -526,7 +526,9 @@ export function walkHandler(rom: RomFile, entry: number, opts: WalkOptions): Wal
 
   function path(start: number, m: boolean, x: boolean, depth: number): void {
     let addr = start
-    let acc: AccumulatorSource = { kind: 'unknown' }
+    // Cast, not just annotated: an annotated initialiser narrows `acc` to
+    // 'unknown' and the AND branch's 'immediate' test then reads as dead.
+    let acc = { kind: 'unknown' } as AccumulatorSource
     let yHoldsSpriteNumber = false
 
     for (;;) {
