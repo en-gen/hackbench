@@ -1293,13 +1293,14 @@ export function spriteLayer(
   }
 }
 
+/** Replies kept per working-copy bytes: each holds every sprite's bitmap, so a whole ROM's maps are not. */
+const REPLIES_PER_BYTES = 8
+
 /**
  * Replies per working-copy bytes and map: running every sprite's 64 passes takes a moment. A ROM edit, undo or redo
  * hands out new bytes, but a hand edit to the project's data banks keeps the same array and only drops its models
  * (L1ModelCache.useBanks), so the replies are kept with the banks they were computed under and dropped when those change.
  */
-/** Replies kept per working-copy bytes: each holds every sprite's bitmap, so a whole ROM's maps are not. */
-const REPLIES_PER_BYTES = 8
 const replies = new WeakMap<
   Uint8Array,
   { banks: DataBanks | undefined; byMap: Map<number, ReturnType<typeof compute>> }

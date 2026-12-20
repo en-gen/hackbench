@@ -767,6 +767,33 @@ describe('mapSpriteFrames: the parent fallback routes as the map does (#1011)', 
       expect(reason(mapSpriteFrames(cache, bytes, 'x.sfc', 0x104, 1))).not.toBe('ridesWith')
     })
 
+    // A revert ($0D, $2D, $0D) gives the first answer back, from a reply computed afresh under the new banks object, not
+    // the one kept from before the edit; the step in between already follows the edit.
+    it('a revert to the first banks gives the first answer, recomputed', () => {
+      const { bytes, cache } = edited()
+      const before = cache.banksFor(bytes)
+      expect(drawnBy(mapSprites(cache, bytes, 'x.sfc', 0x104))).toBeUndefined()
+      expect(reason(mapSpriteFrames(cache, bytes, 'x.sfc', 0x104, 1))).not.toBe('ridesWith')
+      const edit = mapSprites(cache, bytes, 'x.sfc', 0x104)
+      cache.useBanks(bytes, banks(0x0d))
+      expect(cache.banksFor(bytes)).not.toBe(before)
+      const reverted = mapSprites(cache, bytes, 'x.sfc', 0x104)
+      expect(reverted).not.toBe(edit)
+      expect(drawnBy(reverted)).toBe(0)
+      expect(reason(mapSpriteFrames(cache, bytes, 'x.sfc', 0x104, 1))).toBe('ridesWith')
+    })
+
+    // A reply computed while no banks were set yet (banksFor undefined) is dropped when the first banks arrive.
+    it('a reply computed before any banks, then the first banks arrive: the reply follows them', () => {
+      const { bytes, cache } = banked()
+      expect(cache.banksFor(bytes)).toBeUndefined()
+      expect(drawnBy(mapSprites(cache, bytes, 'x.sfc', 0x104))).toBe(0)
+      expect(reason(mapSpriteFrames(cache, bytes, 'x.sfc', 0x104, 1))).toBe('ridesWith')
+      cache.useBanks(bytes, banks(0x2d))
+      expect(drawnBy(mapSprites(cache, bytes, 'x.sfc', 0x104))).toBeUndefined()
+      expect(reason(mapSpriteFrames(cache, bytes, 'x.sfc', 0x104, 1))).not.toBe('ridesWith')
+    })
+
     // The planted defect: a reply cache blind to the banks (banksFor pinned to the first banks) answers from before
     // the edit, which is what the two cases above would see, so they can go red.
     it('planted: a reply cache that ignores the banks keeps the old answer', () => {
