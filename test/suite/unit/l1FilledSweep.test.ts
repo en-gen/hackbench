@@ -382,7 +382,7 @@ describe('review witnesses (#1445): each guard of the filled verdict', () => {
     }
   })
   it('sweepFilled throws given neither a ROM nor a driver (the types forbid it; the cast gets past them)', () => {
-    const untyped = sweepFilled as (rom: null, blank: DiffRun[], fill: Fill) => DiffRun[]
+    const untyped = sweepFilled as unknown as (rom: null, blank: DiffRun[], fill: Fill) => DiffRun[]
     expect(() => untyped(null, blankOf(), 'page1')).toThrow('sweepFilled needs a ROM or a driver')
   })
   it('sweepFilled refuses a blank run that differs but has no cells (a sweep without { cells })', () => {
