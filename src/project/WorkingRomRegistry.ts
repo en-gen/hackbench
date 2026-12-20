@@ -464,15 +464,13 @@ export class WorkingRomRegistry {
 
   /**
    * The disk half of an edit whose layer `append` has already put on the
-   * stack: stage the layer, move `ops/redo/` aside (one atomic rename),
-   * commit the layer, then delete the aside best effort. `append` ended the
-   * redo future in memory, so any failure that leaves `ops/redo/` as it was
-   * (the stage, the aside rename, or a commit whose aside was put back) puts
-   * `redo` back: the refused edit changes neither memory nor disk, and the
-   * held copy stays the live instance. Only if the aside cannot be put back
-   * has the disk lost the redo history, and the stamp drop reloads it. The
-   * layer is popped straight back off either way: an edit live in memory but
-   * never on disk would show as committed, then be gone on reopen.
+   * stack: stage, move `ops/redo/` aside (one rename), commit, then delete
+   * the aside best effort. `append` ended the redo future in memory, so any
+   * failure that leaves `ops/redo/` as it was puts `redo` back and the held
+   * copy stays live. Only if the aside cannot be put back has the disk lost
+   * the history, and the stamp drop reloads. The layer is popped back off
+   * either way: an edit live in memory but never on disk would show as
+   * committed, then be gone on reopen.
    */
   private persist(
     manifestPath: string,
@@ -511,10 +509,9 @@ export class WorkingRomRegistry {
 
   /**
    * Append ONE gfx layer holding `chars`: what the GFX view's Save sends.
-   * Same order as setWord (append validates, then persist stages, sets the
-   * redo area aside and commits; popped back if that fails). A GfxRefusal (the arena would
-   * overflow, a character the file lacks) comes back as `refused` with the
-   * stack untouched.
+   * Same order as setWord (append validates, then persist; popped back if
+   * that fails). A GfxRefusal (the arena would overflow, a character the file
+   * lacks) comes back as `refused` with the stack untouched.
    */
   setGfx(
     manifestPath: string,

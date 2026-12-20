@@ -369,13 +369,12 @@ export function moveRedoToLayers(projectDirectory: string, expectedId: string): 
 }
 
 /**
- * Ends the redo future by renaming `ops/redo/` aside, which is one atomic
- * step: either all of the history is gone from `redo/` or none of it is,
- * where a recursive delete that dies part-way strands half of it. Returns
- * the aside directory, or undefined when there was no redo area. The caller
+ * Ends the redo future by renaming `ops/redo/` aside: one atomic step, where
+ * a recursive delete that dies part-way strands half the history. Returns the
+ * aside directory, or undefined when there was no redo area. The caller
  * deletes it (dropRedoAside) once the new layer has committed, or puts it back
- * (restoreRedoAside) if the commit fails. The name is unique so a leftover
- * aside from an earlier crash can never block this rename.
+ * (restoreRedoAside). The name is unique so an aside left by a crash never
+ * blocks this rename.
  */
 export function setRedoAside(projectDirectory: string): string | undefined {
   const aside = path.join(
