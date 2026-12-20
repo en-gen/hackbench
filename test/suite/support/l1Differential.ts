@@ -13,7 +13,7 @@ import { createHash } from 'node:crypto'
 import type { RomFile } from '../../../src/rom/RomFile'
 import { createGrid, expandObject, TILE_EMPTY } from '../../../src/rom/ObjectExpander'
 import { SCREEN_H, type LevelObject } from '../../../src/rom/LevelParser'
-import type { TileGrid } from '../../../src/rom/objectHandlers/cursor'
+import { cellOfOffset, type TileGrid } from '../../../src/rom/objectHandlers/cursor'
 import {
   ADDR_TILESET_DISPATCH,
   TILESET_DISPATCH_COUNT,
@@ -26,6 +26,7 @@ import {
   interpret,
   horizontalPlacement,
   applyWrites,
+  seedFromGrid,
   ENTRY_STANDARD,
   ENTRY_EXTENDED,
   type BufferWrite,
@@ -67,6 +68,42 @@ export interface DiffRun {
    * <message>` plus the cells written before the throw is digested if it throws. Null for an agreeing run.
    */
   portDigest: string | null
+  /** The grid both sides started on (#1445); unset is the blank grid. */
+  fill?: Fill
+  /**
+   * Cells whose tiles differ, keyed row * 0x10000 + col. A blank run lists
+   * every differing cell; a filled run lists only NEW ones, cells that do not
+   * already differ in the blank run of the same case (#1445).
+   */
+  diffCells?: number[]
+  /** The [port, interpreter] tiles of each `diffCells` cell, in the same order. */
+  diffTiles?: [number, number][]
+  /**
+   * Filled runs only: every new cell has equal low bytes, the port's page is 0
+   * and the interpreter's is the page the fill put there, so the port wrote a
+   * page byte the game leaves alone (#1107, "page byte overwritten").
+   */
+  pageOverwritten?: boolean
+}
+
+/**
+ * The grids a sweep can start on (#1445). `page1` is page 1 with low byte
+ * $25 everywhere, so a merge reads empty and a difference can only come from
+ * the page byte; `random` is a seeded mix of page 0 and page 1 tiles with
+ * every low byte, so merges see real tiles too.
+ */
+export type Fill = 'blank' | 'page1' | 'random'
+export const FILLS: readonly Fill[] = ['page1', 'random']
+export const RANDOM_FILL_SEED = 0x1445
+
+/** The tile a fill puts at a cell: a stateless hash, so restoring a cell needs no copy. */
+export function fillTile(fill: Fill, row: number, col: number): number {
+  if (fill === 'blank') return TILE_EMPTY
+  if (fill === 'page1') return 0x100 | TILE_EMPTY
+  let h = Math.imul(RANDOM_FILL_SEED ^ (row * 0x10000 + col), 0x9e3779b1)
+  h = Math.imul(h ^ (h >>> 15), 0x85ebca6b)
+  h ^= h >>> 13
+  return h & 0x1ff
 }
 
 /** Columns 0 and 15 put every screen-edge crossing on the first or last write. */
@@ -183,6 +220,24 @@ export function sameScreen(a: TileGrid, b: TileGrid, screen: number): boolean {
   return true
 }
 
+/** Every cell whose tiles differ, keyed row * 0x10000 + col, in cell order. */
+export function diffCellsOf(a: TileGrid, b: TileGrid): number[] {
+  const out: number[] = []
+  for (let row = 0; row < Math.max(a.length, b.length); row++) {
+    const n = Math.max(a[row]?.length ?? 0, b[row]?.length ?? 0)
+    for (let c = 0; c < n; c++)
+      if ((a[row]?.[c] ?? TILE_EMPTY) !== (b[row]?.[c] ?? TILE_EMPTY)) out.push(row * 0x10000 + c)
+  }
+  return out
+}
+
+/** Cells one side wrote and the other did not, or wrote with another value ($25 included). */
+export const writtenDiffCells = (a: WrittenCells, b: WrittenCells): number[] =>
+  [...new Set([...a.keys(), ...b.keys()])].filter(k => a.get(k) !== b.get(k))
+
+const onOwnScreen = (k: number) =>
+  Math.floor(k / 0x10000) < SCREEN_H && Math.floor((k % 0x10000) / 16) === SCREEN
+
 /** The per-case verdict sweep() records: whole-grid and own-screen-only. */
 export function compareRun(port: TileGrid, mine: TileGrid) {
   return { differs: !sameGrid(port, mine), ownScreenDiffers: !sameScreen(port, mine, SCREEN) }
@@ -192,11 +247,26 @@ export function compareRun(port: TileGrid, mine: TileGrid) {
 export interface Rig {
   port: ReturnType<typeof recordedGrid>
   mine: ReturnType<typeof recordedGrid>
+  /**
+   * Record each differing run's cells and tiles (#1445). Only the runs that
+   * use them pay for the whole-grid scan: blank runs a fill will re-run, and
+   * the wide columns. The blank corpus test leaves it off.
+   */
+  cells?: boolean
 }
-export const newRig = (): Rig => ({
+export const newRig = (cells = false): Rig => ({
   port: recordedGrid(GRID_SCREENS),
   mine: recordedGrid(GRID_SCREENS),
+  ...(cells && { cells }),
 })
+
+/** The [port, interpreter] tile of each cell, unwritten cells reading as `blank`. */
+const tilesAt = (rig: Rig, cells: number[], blank: (row: number, col: number) => number) =>
+  cells.map(k => {
+    const [row, col] = [Math.floor(k / 0x10000), k % 0x10000]
+    const want = blank(row, col)
+    return [rig.port.raw[row]?.[col] ?? want, rig.mine.raw[row]?.[col] ?? want] as [number, number]
+  })
 
 /**
  * One case's verdict, filled into `run`. `expand` draws the port's version of
@@ -236,69 +306,262 @@ export function stepCase(
   run.writtenDiffers = !sameWritten(rig.port.written, rig.mine.written)
   // Before the reset below: the record still holds this case's port output.
   if (run.differs || run.writtenDiffers) run.portDigest = portDigestOf(rig.port.written)
+  // Per cell, so a filled run of the same case can tell new differences from these (#1445).
+  if (rig.cells && (run.differs || run.writtenDiffers)) {
+    run.diffCells = [
+      ...new Set([
+        ...diffCellsOf(rig.port.raw, rig.mine.raw),
+        ...writtenDiffCells(rig.port.written, rig.mine.written),
+      ]),
+    ].sort((a, b) => a - b)
+    run.diffTiles = tilesAt(rig, run.diffCells, () => TILE_EMPTY)
+  }
   if (run.differs || r.writes.length > 0 || rig.port.written.size > 0) {
     rig.port = recordedGrid(GRID_SCREENS)
     rig.mine = recordedGrid(GRID_SCREENS)
   }
 }
 
-export function sweep(rom: RomFile): DiffRun[] {
-  const cases: [Kind, number, number, number][] = []
+export type Case = [Kind, number, number, number]
+
+const interpretAt = (
+  rom: RomFile,
+  [kind, ts, obj, size]: Case,
+  x: number,
+  y: number,
+  seed?: (addr: number) => number | undefined,
+): InterpretResult =>
+  interpret(
+    rom,
+    kind === 'standard' ? ENTRY_STANDARD : ENTRY_EXTENDED,
+    horizontalPlacement(kind, obj, size, x, y),
+    { tileset: ts },
+    { primitives: VANILLA_PRIMITIVES, ...(seed && { seed }) },
+  )
+
+const runOf = (
+  [kind, ts, obj, size]: Case,
+  col: number,
+  row: number,
+  fits: boolean,
+  r: InterpretResult,
+): DiffRun => ({
+  kind,
+  tileset: ts,
+  obj,
+  size,
+  col,
+  row,
+  fits,
+  leaf: r.dispatches[r.dispatches.length - 1] ?? 0,
+  top: r.dispatches[kind === 'standard' ? 1 : 0] ?? 0,
+  refusal: r.refusal?.reason ?? null,
+  differs: null,
+  ownScreenDiffers: null,
+  writtenDiffers: null,
+  digest: digestOf(r.writes),
+  portDigest: null,
+})
+
+const objectOf = ([kind, , obj, size]: Case, x: number, y: number) =>
+  ({ type: kind, objectNumber: obj, settings: size, x, y }) as LevelObject
+
+/** One case on the blank grid, at the first candidate row where it fits. */
+function blankCase(rom: RomFile, rig: Rig, c: Case, col: number, rows: readonly number[]): DiffRun {
+  const x = SCREEN * 16 + col
+  const at = (y: number) => interpretAt(rom, c, x, y)
+  // Compare at the first row that fits, else the first that completes, else rows[0].
+  const first: [number, InterpretResult] = [rows[0], at(rows[0])]
+  let chosen: [number, InterpretResult] | null = null
+  let completed: [number, InterpretResult] | null = null
+  for (const y of rows) {
+    const upper = y === rows[0] ? first[1] : at(y)
+    if (upper.refusal) continue
+    completed ??= [y, upper]
+    const lower = y < 26 ? at(y + 1) : null
+    if (lower && !lower.refusal && translates(upper.writes, lower.writes)) {
+      chosen = [y, upper]
+      break
+    }
+  }
+  const [row, r] = chosen ?? completed ?? first
+  const run = runOf(c, col, row, chosen !== null, r)
+  stepCase(rig, run, r, grid => expandObject(grid, objectOf(c, x, row), rom, c[1]))
+  return run
+}
+
+/** `cells`: record per-cell differences, which only a run to be re-run on a fill needs. */
+export function sweep(rom: RomFile, { cells = false }: { cells?: boolean } = {}): DiffRun[] {
+  const cases: Case[] = []
   for (const ts of dispatcherTilesets(rom))
     for (let o = 1; o <= STANDARD_HANDLER_COUNT; o++)
       for (let s = 0; s < 256; s++) cases.push(['standard', ts, o, s])
   for (let e = 0; e < EXTENDED_DISPATCH_COUNT; e++) cases.push(['extended', 0, e, e])
 
   const runs: DiffRun[] = []
-  const rig = newRig()
-  for (const { col, rows } of PLACEMENTS) {
-    const x = SCREEN * 16 + col
-    for (const [kind, ts, obj, size] of cases) {
-      const at = (y: number): InterpretResult =>
-        interpret(
-          rom,
-          kind === 'standard' ? ENTRY_STANDARD : ENTRY_EXTENDED,
-          horizontalPlacement(kind, obj, size, x, y),
-          { tileset: ts },
-          { primitives: VANILLA_PRIMITIVES },
-        )
-      // Compare at the first row that fits, else the first that completes, else rows[0].
-      const first: [number, InterpretResult] = [rows[0], at(rows[0])]
-      let chosen: [number, InterpretResult] | null = null
-      let completed: [number, InterpretResult] | null = null
-      for (const y of rows) {
-        const upper = y === rows[0] ? first[1] : at(y)
-        if (upper.refusal) continue
-        completed ??= [y, upper]
-        const lower = y < 26 ? at(y + 1) : null
-        if (lower && !lower.refusal && translates(upper.writes, lower.writes)) {
-          chosen = [y, upper]
-          break
-        }
-      }
-      const fits = chosen !== null
-      const [row, r] = chosen ?? completed ?? first
-      const run: DiffRun = {
-        kind,
-        tileset: ts,
-        obj,
-        size,
-        col,
-        row,
-        fits,
-        leaf: r.dispatches[r.dispatches.length - 1] ?? 0,
-        top: r.dispatches[kind === 'standard' ? 1 : 0] ?? 0,
-        refusal: r.refusal?.reason ?? null,
-        differs: null,
-        ownScreenDiffers: null,
-        writtenDiffers: null,
-        digest: digestOf(r.writes),
-        portDigest: null,
-      }
-      runs.push(run)
-      const object = { type: kind, objectNumber: obj, settings: size, x, y: row } as LevelObject
-      stepCase(rig, run, r, grid => expandObject(grid, object, rom, ts))
+  const rig = newRig(cells)
+  for (const { col, rows } of PLACEMENTS)
+    for (const c of cases) runs.push(blankCase(rom, rig, c, col, rows))
+  return runs
+}
+
+/**
+ * Known drift the three PLACEMENTS columns never reach (#1445; #1107 comment
+ * 2): extended objects only, each at the columns named. Kept to these cases so
+ * the run stays small; the candidate rows are PLACEMENTS' own.
+ */
+export const WIDE_PLACEMENTS: readonly { obj: number; cols: readonly number[] }[] = [
+  { obj: 0x80, cols: [8] },
+  { obj: 0x84, cols: [8] },
+  { obj: 0x49, cols: [10, 11, 12, 13, 14] },
+  { obj: 0x90, cols: [14] },
+]
+const WIDE_ROWS = PLACEMENTS[0].rows
+
+/** The WIDE_PLACEMENTS cases on the blank grid, in the order listed. */
+export function sweepWide(rom: RomFile): DiffRun[] {
+  const rig = newRig(true)
+  return WIDE_PLACEMENTS.flatMap(({ obj, cols }) =>
+    cols.map(col => blankCase(rom, rig, ['extended', 0, obj, obj], col, WIDE_ROWS)),
+  )
+}
+
+/** A recorded grid that starts on `fill` instead of the blank grid. */
+export function filledGrid(fill: Fill): ReturnType<typeof recordedGrid> {
+  const g = recordedGrid(GRID_SCREENS)
+  g.raw.forEach((cells, row) => cells.forEach((_t, col) => (cells[col] = fillTile(fill, row, col))))
+  return g
+}
+
+/** Both sides' grids for filled runs, restored cell by cell after each case. */
+export interface FilledRig extends Rig {
+  fill: Fill
+}
+export const newFilledRig = (fill: Fill): FilledRig => ({
+  fill,
+  port: filledGrid(fill),
+  mine: filledGrid(fill),
+})
+
+/**
+ * One case on a filled grid. `blankCells` are the cells that differ in the
+ * blank run of the same case; a difference only there is not new (#1445).
+ * The verdict is about tiles only: `differs` and `ownScreenDiffers` are true
+ * when a NEW cell differs (on the object's screen, for the second), and
+ * `writtenDiffers` is false, because writes of $25 are judged in the blank
+ * run. Both grids start equal, so only a written cell can differ, and the
+ * written cells are put back to the fill afterwards.
+ */
+export function stepFilled(
+  rig: FilledRig,
+  run: DiffRun,
+  r: Pick<InterpretResult, 'writes' | 'refusal'>,
+  expand: (grid: TileGrid) => void,
+  blankCells: readonly number[] = [],
+): void {
+  run.fill = rig.fill
+  rig.port.written.clear()
+  rig.mine.written.clear()
+  if (r.refusal) return
+  expand(rig.port.grid)
+  applyWrites(rig.mine.grid, r.writes)
+  const keys = new Set([...rig.port.written.keys(), ...rig.mine.written.keys()])
+  const old = new Set(blankCells)
+  // Cells whose page byte the interpreter wrote: a page difference there is not the port's overwrite.
+  const pageWritten = new Set(
+    r.writes.flatMap(w => {
+      const c = w.addr >>> 16 === 0x7e ? null : cellOfOffset((w.addr & 0xffff) - 0xc800)
+      return c ? [c.row * 0x10000 + c.col] : []
+    }),
+  )
+  const fresh: number[] = []
+  let pageOverwritten = true
+  for (const k of [...keys].sort((a, b) => a - b)) {
+    const [row, col] = [Math.floor(k / 0x10000), k % 0x10000]
+    const want = fillTile(rig.fill, row, col)
+    const [p, m] = [rig.port.raw[row][col] ?? want, rig.mine.raw[row][col] ?? want]
+    if (p === m || old.has(k)) continue
+    fresh.push(k)
+    if ((p & 0xff) !== (m & 0xff) || p >> 8 !== 0 || m >> 8 === 0 || pageWritten.has(k))
+      pageOverwritten = false
+  }
+  run.differs = fresh.length > 0
+  run.ownScreenDiffers = fresh.some(onOwnScreen)
+  run.writtenDiffers = false
+  if (run.differs) {
+    run.diffCells = fresh
+    run.diffTiles = tilesAt(rig, fresh, (row, col) => fillTile(rig.fill, row, col))
+    run.pageOverwritten = pageOverwritten
+    run.portDigest = portDigestOf(rig.port.written)
+  }
+  for (const side of [rig.port, rig.mine])
+    for (const k of side.written.keys()) {
+      const [row, col] = [Math.floor(k / 0x10000), k % 0x10000]
+      side.raw[row][col] = fillTile(rig.fill, row, col)
     }
+  // A port that pads a row past its end (writeTile) leaves it longer; trim it back.
+  for (const side of [rig.port, rig.mine])
+    for (const cells of side.raw)
+      if (cells.length > GRID_SCREENS * 16) cells.length = GRID_SCREENS * 16
+}
+
+/**
+ * The blank runs again on `fill`, each at the row its blank run chose, both
+ * sides starting on the same tiles (the interpreter reads them through its
+ * seed). A case refused on the blank grid is left out: its refusal is judged
+ * there. A case that newly refuses keeps its refusal, unpinned, so the tally
+ * reports it.
+ */
+/** How sweepFilled runs one case: the ROM by default, a stub in the synthetic tests. */
+export interface CaseDriver {
+  interpret: (
+    c: Case,
+    x: number,
+    y: number,
+    seed: (addr: number) => number | undefined,
+  ) => InterpretResult
+  expand: (grid: TileGrid, c: Case, x: number, y: number) => void
+}
+export const romDriver = (rom: RomFile): CaseDriver => ({
+  interpret: (c, x, y, seed) => interpretAt(rom, c, x, y, seed),
+  expand: (grid, c, x, y) => expandObject(grid, objectOf(c, x, y), rom, c[1]),
+})
+
+/** With a ROM the driver is optional; without one (a synthetic test) it is required. */
+export function sweepFilled(
+  rom: RomFile,
+  blank: readonly DiffRun[],
+  fill: Fill,
+  driver?: CaseDriver,
+): DiffRun[]
+export function sweepFilled(
+  rom: null,
+  blank: readonly DiffRun[],
+  fill: Fill,
+  driver: CaseDriver,
+): DiffRun[]
+export function sweepFilled(
+  rom: RomFile | null,
+  blank: readonly DiffRun[],
+  fill: Fill,
+  given?: CaseDriver,
+): DiffRun[] {
+  const driver = given ?? (rom && romDriver(rom))
+  if (!driver) throw new Error('sweepFilled needs a ROM or a driver')
+  const rig = newFilledRig(fill)
+  const seed = seedFromGrid(filledGrid(fill).raw)
+  const runs: DiffRun[] = []
+  for (const b of blank) {
+    if (b.refusal !== null) continue
+    // Without the blank run's cells every old difference would read as new.
+    if ((b.differs || b.writtenDiffers) && !b.diffCells)
+      throw new Error(`${caseName(b)}: blank run has no diffCells; sweep with { cells: true }`)
+    const c: Case = [b.kind, b.tileset, b.obj, b.size]
+    const x = SCREEN * 16 + b.col
+    const r = driver.interpret(c, x, b.row, seed)
+    const run = runOf(c, b.col, b.row, b.fits, r)
+    stepFilled(rig, run, r, grid => driver.expand(grid, c, x, b.row), b.diffCells)
+    runs.push(run)
   }
   return runs
 }

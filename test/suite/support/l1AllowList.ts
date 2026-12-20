@@ -16,10 +16,13 @@
  * disagreement rows is compared, not pinned.
  *
  * To regenerate after a deliberate change, run the corpus test and copy the
- * `actual` side of the failing diff.
+ * `actual` side of the failing diff. A moved digest needs its cause explained
+ * (in the commit and the row), not only a new pin: under a broad predicate
+ * (driftShaped, and the filled rows that take any cells) the digests are what
+ * catch a second fault landing in the same cases.
  */
 import { createHash } from 'node:crypto'
-import { hex6, type DiffRun } from './l1Differential'
+import { hex6, type DiffRun, type Fill } from './l1Differential'
 
 export interface Known {
   routine: number
@@ -118,6 +121,96 @@ export const KNOWN_DISAGREEMENTS: Known[] = [
   ] as [number, Known['expect']][]).map(([a, e]) => row(a, r => r.col === 15, DRIFT, e)),
   row(0x0dbadc, all, 'rows wrap through LevelLoadPos, not _E, and blocks step $B0 (bank_0D.asm:4433-4470)', [558, 584, '8ab91c97a6', '8edf17dcaf']),
 ]
+
+/**
+ * The drift shape, read off the differing cells: on each row below the start
+ * row, the cells split into a block and the same block (row - start) screens
+ * right. That is the port's row where the object was placed and the game's row
+ * after every earlier row moved it one screen on (DRIFT). The tiles are
+ * checked as a swap, both ways round: the port's tile at each block cell is
+ * the game's tile at its shifted cell, and the game's tile at the block cell
+ * is the port's tile at the shifted cell. It does not check which tiles those
+ * are (the digests pin them). Any other cell, a different shift, a tile that
+ * breaks the swap, or a difference on the start row fails it.
+ */
+export function driftShaped(r: DiffRun): boolean {
+  const cells = r.diffCells ?? []
+  const tiles = r.diffTiles
+  if (cells.length === 0 || tiles?.length !== cells.length) return false
+  const byRow = new Map<number, [number, number, number][]>()
+  cells.forEach((k, i) => {
+    const row = Math.floor(k / 0x10000)
+    byRow.set(row, [...(byRow.get(row) ?? []), [k % 0x10000, ...tiles[i]]])
+  })
+  for (const [row, cs] of byRow) {
+    const shift = 16 * (row - r.row)
+    const half = cs.length / 2
+    if (shift <= 0 || !Number.isInteger(half)) return false
+    const sorted = [...cs].sort((a, b) => a[0] - b[0])
+    for (let i = 0; i < half; i++) {
+      const [[col, port, gameAtBlock], [moved, portAtShift, game]] = [sorted[i], sorted[i + half]]
+      if (moved !== col + shift || port !== game || gameAtBlock !== portAtShift) return false
+    }
+  }
+  return true
+}
+
+const blankAt = (cols: number[]) => (r: DiffRun) =>
+  !r.fill && cols.includes(r.col) && driftShaped(r)
+
+/**
+ * The columns PLACEMENTS never reach, for the objects with known drift there
+ * (#1445; l1Differential.ts WIDE_PLACEMENTS). Every row is the drift cause
+ * only: blank runs at its columns whose differing cells are drift shaped. The
+ * same cases on the filled grids must add nothing new, so no row matches one.
+ */
+// prettier-ignore
+export const KNOWN_WIDE: Known[] = [
+  // $80 and $84 are 10 and 9 wide, so at column 8 their rows end past column 15 (#655 lists both leaves).
+  row(0x0deb6a, blankAt([8]), `${DRIFT} (#655, column 8)`, [1, 1, 'ecf6a778b4', '3cd84a4346']),
+  row(0x0dc2e9, blankAt([8]), `${DRIFT} (#655, column 8)`, [1, 1, '86df507c6a', 'e62d9cf4a0']),
+  // #1107 comment 2: $49 is 6 wide, so from column 10 its rows end on column 15; #655 covers column 15 only.
+  row(0x0deabf, blankAt([10, 11, 12, 13, 14]), `${DRIFT} (#1107, columns 10-14)`, [5, 5, '9102c3ff03', '9c41cfb8b0']),
+  // #1107 comment 2: $90 is 2 wide, so at column 14 its rows end on column 15.
+  row(0x0dc31e, blankAt([14]), `${DRIFT} (#1107, column 14)`, [1, 1, 'ebb83ecfb4', '90b85a0b9b']),
+]
+
+/** A filled run's new cells as [row, column] from where the object was placed. */
+const relCells = (r: DiffRun) =>
+  (r.diffCells ?? []).map(k => [Math.floor(k / 0x10000) - r.row, (k % 0x10000) - 80 - r.col])
+const pageFault = (fill: Fill, cells: (rel: number[][]) => boolean) => (r: DiffRun) =>
+  r.fill === fill && r.pageOverwritten === true && cells(relCells(r))
+const anyCells = () => true
+const PAGE =
+  'page byte overwritten: the port writes page 0 where the game writes only the low byte (#1107)'
+
+/**
+ * The PLACEMENTS cases again on the filled grids (#1445), new differences
+ * only. The nightly sweep, L1Interpret.filled.nightly.test.ts, pins them: the
+ * full table takes minutes per fill. Every row is the page-byte cause
+ * (`pageOverwritten`), and where #1107 names the cells, those cells only.
+ */
+const oneCell = (y: number, x: number) => (rel: number[][]) =>
+  rel.length === 1 && rel[0][0] === y && rel[0][1] === x
+type FilledCause = [number, (rel: number[][]) => boolean, string, Known['expect'], Known['expect']]
+// [routine, which cells, game code, page1 expect, random expect]
+// prettier-ignore
+const FILLED_CAUSES: FilledCause[] = [
+  // Only rows 0, 2, 4...: the top row of each pair; the bottom row's setPage0 is right.
+  [0x0db9c0, rel => rel.every(([y]) => y % 2 === 0), 'top rows, bank_0D.asm:4304-4344', [768, 768, 'e4ffb2ef59', '9f6c4f0db4'], [768, 768, 'e4ffb2ef59', '9f6c4f0db4']],
+  // One cell, the second of the start row.
+  [0x0db7aa, oneCell(0, 1), 'bank_0D.asm:4013-4034', [768, 768, 'f274402f84', 'ba6f9580bd'], [330, 330, '0c07f2dc9e', 'dc0be538e5']],
+  // One cell, the first slope cell.
+  [0x0db863, oneCell(0, 0), 'first slope cell, bank_0D.asm:4108-4129', [723, 723, '7f3a7bbcbe', 'e257162753'], [418, 418, '737b908950', '55bb92a76e']],
+  // Any cells, but still only page-byte differences: pageOverwritten requires the port's low byte to equal the game's
+  // (the interpreter's) in every new cell, so a wrong tile is not absorbed; the digests catch a changed page pattern.
+  [0x0da7c1, anyCells, 'bank_0D.asm:1762-1778', [3, 3, '770f558c6f', '2a40edff2d'], [3, 3, '770f558c6f', '2a40edff2d']],
+  [0x0dbadc, anyCells, 'bank_0D.asm:4433-4470', [584, 584, '02fab913dc', '96a18f1ab7'], [584, 584, '02fab913dc', '96a18f1ab7']],
+]
+export const KNOWN_FILLED: Known[] = FILLED_CAUSES.flatMap(([routine, cells, where, p1, rnd]) => [
+  row(routine, pageFault('page1', cells), `${PAGE}; ${where}; page1 fill`, p1),
+  row(routine, pageFault('random', cells), `${PAGE}; ${where}; random fill`, rnd),
+])
 
 export interface KnownRefusal {
   reason: string
