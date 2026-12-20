@@ -527,12 +527,27 @@ export const romDriver = (rom: RomFile): CaseDriver => ({
   expand: (grid, c, x, y) => expandObject(grid, objectOf(c, x, y), rom, c[1]),
 })
 
+/** With a ROM the driver is optional; without one (a synthetic test) it is required. */
+export function sweepFilled(
+  rom: RomFile,
+  blank: readonly DiffRun[],
+  fill: Fill,
+  driver?: CaseDriver,
+): DiffRun[]
+export function sweepFilled(
+  rom: null,
+  blank: readonly DiffRun[],
+  fill: Fill,
+  driver: CaseDriver,
+): DiffRun[]
 export function sweepFilled(
   rom: RomFile | null,
   blank: readonly DiffRun[],
   fill: Fill,
-  driver: CaseDriver = romDriver(rom!),
+  given?: CaseDriver,
 ): DiffRun[] {
+  const driver = given ?? (rom && romDriver(rom))
+  if (!driver) throw new Error('sweepFilled needs a ROM or a driver')
   const rig = newFilledRig(fill)
   const seed = seedFromGrid(filledGrid(fill).raw)
   const runs: DiffRun[] = []
