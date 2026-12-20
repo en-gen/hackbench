@@ -181,8 +181,11 @@ describe.skipIf(!romsPresent)('the classification as the six carts hold it', () 
     // the two ids that refuse are $4F and $50, both `ambiguous`, so their
     // stops are discarded and no count moves. Measured thresholds, by
     // bisecting each ceiling against the default result on all six carts:
-    // the corpus needs a depth of 5, and the shared probe budget peaked at
-    // 664 (one run, one machine; the old per-call figure of 159 is superseded).
+    // the corpus needs a depth of 5. The budget charges a remembered callee
+    // the steps it cost; the peak charged cost of one top-level probe was
+    // 1597/1597/1643/1594/1624/1613/1614 per ROM (7 ROMs x 201 ids through
+    // readGfxRoutines and walkHandler; one run, one machine), against a
+    // default of 4000, about 2.4x the worst. The old per-call 159 is stale.
     for (const { name, rom } of allRoms()) {
       const refused: string[] = []
       for (let id = 0; id < TILEMAP_IDS; id++) {
@@ -192,6 +195,21 @@ describe.skipIf(!romsPresent)('the classification as the six carts hold it', () 
           if (stop === 'probeBudget' || stop === 'probeDepth') {
             refused.push(`$${id.toString(16)}: ${stop}`)
           }
+        }
+      }
+      expect(refused, name).toEqual([])
+    }
+  })
+
+  it('no reading on any cart carries a probe refusal, over all 201 ids', () => {
+    for (const { name, rom } of allRoms()) {
+      const refused: string[] = []
+      for (const [id, r] of readGfxRoutines(rom)) {
+        if (
+          r.kind === 'unreached' &&
+          r.stops.some(s => s === 'probeBudget' || s === 'probeDepth')
+        ) {
+          refused.push(`$${id.toString(16)}`)
         }
       }
       expect(refused, name).toEqual([])

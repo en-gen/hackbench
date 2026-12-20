@@ -145,9 +145,11 @@ describe('call order does not change what the walk reaches (#1439)', () => {
     expect(reached(cart('viaFirst'))).toEqual(['wanted'])
   })
 
-  // The whole result is order independent, `stops` included: a callDepth
-  // stop at a site that a shallower arrival later descends into is withdrawn.
-  // Only instructionsDecoded and probeSteps (work counters) may differ.
+  // The whole result is order independent while `insnBudget` does not bind:
+  // a callDepth stop at a site that a shallower arrival later descends into
+  // is withdrawn. Only instructionsDecoded and probeSteps (work counters) may
+  // differ. When insnBudget binds, which arrival spends it first decides what
+  // the walk reaches; the test after this one pins that, it does not fix it.
   it('gives the same reached, branches, stores and stops whichever call comes first', () => {
     const whole = (o: 'viaFirst' | 'directFirst') => {
       const r = walkHandler(cart(o), AT, { watch, callDepth: 2 })
@@ -161,6 +163,15 @@ describe('call order does not change what the walk reaches (#1439)', () => {
     expect(whole('viaFirst')).toEqual(whole('directFirst'))
   })
 
+  it('with insnBudget binding, order DOES change the result (documented, inherent to re-walks)', () => {
+    const at = (o: 'viaFirst' | 'directFirst') => {
+      const r = walkHandler(cart(o), AT, { watch, callDepth: 2, insnBudget: 3 })
+      return { reached: [...r.reached.keys()], stops: [...r.stops].sort() }
+    }
+    expect(at('viaFirst')).toEqual({ reached: [], stops: ['callDepth', 'insnBudget'] })
+    expect(at('directFirst')).toEqual({ reached: ['wanted'], stops: ['insnBudget'] })
+  })
+
   it('reports a branch once, however many depths reached it', () => {
     const rom = cart('viaFirst')
     rom.writeAt(R, [0xd0, 0x00, ...jsr(S), ...RTS])
@@ -169,41 +180,134 @@ describe('call order does not change what the walk reaches (#1439)', () => {
   })
 })
 
-describe('probe verdicts do not depend on call order (#1438 review)', () => {
+describe('a probe costs the same whichever callee was probed first (#1438 review)', () => {
   const A = 0x03a000
   const B = 0x03a100
   const C = 0x03a200
+  const X = 0x03b000
+  const D = 0x03a400
   const nops = (n: number) => Array<number>(n).fill(0xea)
+  const jmp = (t: number) => [0x4c, t & 0xff, (t >> 8) & 0xff]
 
-  /** B and C are 60 NOPs then RTS. A calls both, so A alone costs more than
-   *  the budget of 100 while either one alone fits. */
-  function cart(handler: number[]): RomFile {
+  const whole = (rom: RomFile, opts: object = {}) => {
+    const r = walkHandler(rom, AT, { watch, callDepth: 0, ...opts })
+    return {
+      reached: [...r.reached],
+      branches: r.branches,
+      tileStores: r.tileStores,
+      stops: [...r.stops].sort(),
+    }
+  }
+  /** Same routines, the handler's first two calls in either order. */
+  function cart(handler: number[], build: (rom: RomFile) => void): RomFile {
     const rom = blankRom()
-    rom.writeAt(AT, handler)
-    rom.writeAt(A, [...jsr(B), ...jsr(C), ...RTS])
-    rom.writeAt(B, [...nops(60), ...RTS])
-    rom.writeAt(C, [...nops(60), ...RTS])
+    rom.writeAt(AT, [...handler, ...jsr(TARGET), ...RTS])
+    build(rom)
     rom.writeAt(TARGET, RTS)
     return rom
   }
-  const opts = { watch, probeBudget: 100, callDepth: 0 }
+  const sameEitherOrder = (
+    build: (rom: RomFile) => void,
+    first: number[],
+    second: number[],
+    opts: object = {},
+  ) => {
+    const one = whole(cart([...first, ...second], build), opts)
+    const two = whole(cart([...second, ...first], build), opts)
+    expect(one).toEqual(two)
+    return one
+  }
 
-  it('a memoised callee still costs its steps, so the order of calls changes nothing', () => {
-    const bFirst = walkHandler(cart([...jsr(B), ...jsr(A), ...jsr(TARGET), ...RTS]), AT, opts)
-    const aFirst = walkHandler(cart([...jsr(A), ...jsr(B), ...jsr(TARGET), ...RTS]), AT, opts)
-    expect([...bFirst.reached.keys()]).toEqual([...aFirst.reached.keys()])
-    expect([...bFirst.stops].sort()).toEqual([...aFirst.stops].sort())
-    // A needs 120+ steps under a budget of 100: refused either way.
-    expect(bFirst.stops.has('probeBudget')).toBe(true)
-    expect(bFirst.reached.has('wanted')).toBe(false)
+  it('a remembered callee still costs its steps', () => {
+    const build = (rom: RomFile) => {
+      rom.writeAt(A, [...jsr(B), ...jsr(C), ...RTS])
+      rom.writeAt(B, [...nops(60), ...RTS])
+      rom.writeAt(C, [...nops(60), ...RTS])
+    }
+    const r = sameEitherOrder(build, jsr(B), jsr(A), { probeBudget: 100 })
+    // A needs 120+ steps under 100: refused either way.
+    expect(r.stops).toContain('probeBudget')
+    expect(r.reached).toEqual([])
+  })
+
+  it('a callee that fits alone and a caller that does not: same either way (A = JSR B, 50 NOPs)', () => {
+    const build = (rom: RomFile) => {
+      rom.writeAt(A, [...jsr(B), ...nops(50), ...RTS])
+      rom.writeAt(B, [...nops(60), ...RTS])
+    }
+    const r = sameEitherOrder(build, jsr(B), jsr(A), { probeBudget: 100 })
+    expect(r.stops).toContain('probeBudget')
+  })
+
+  it('a callee that ends in a jump into its caller costs the same either way', () => {
+    // A = JSR B : JSR C : RTS, and C runs 60 NOPs then JMP A+6, A's RTS.
+    const build = (rom: RomFile) => {
+      rom.writeAt(A, [...jsr(B), ...jsr(C), ...RTS])
+      rom.writeAt(B, [...nops(60), ...RTS])
+      rom.writeAt(C, [...nops(60), ...jmp(A + 6)])
+    }
+    const one = whole(cart([...jsr(B), ...jsr(C), ...jsr(A)], build), { probeBudget: 100 })
+    const two = whole(cart([...jsr(A), ...jsr(B), ...jsr(C)], build), { probeBudget: 100 })
+    expect(one).toEqual(two)
+  })
+
+  it('two callees sharing a JMP tail give one result either way, at 100 and at the default', () => {
+    for (const [tail, opts] of [
+      [60, { probeBudget: 100 }],
+      // B and D each cost about the tail; together they pass the default.
+      [Math.ceil(DEFAULT_PROBE_BUDGET * 0.6), {}],
+    ] as const) {
+      const build = (rom: RomFile) => {
+        rom.writeAt(X, [...nops(tail), ...RTS])
+        rom.writeAt(B, jmp(X))
+        rom.writeAt(D, jmp(X))
+        rom.writeAt(A, [...jsr(B), ...jsr(D), ...RTS])
+      }
+      const r = sameEitherOrder(build, jsr(B), jsr(A), opts)
+      expect(r.stops, `tail ${tail}`).toContain('probeBudget')
+    }
   })
 
   it('a budget refusal is not remembered: a later probe of the callee starts fresh', () => {
+    const build = (rom: RomFile) => {
+      rom.writeAt(A, [...jsr(B), ...jsr(C), ...RTS])
+      rom.writeAt(B, [...nops(60), ...RTS])
+      rom.writeAt(C, [...nops(60), ...RTS])
+    }
     //  BNE +4 : JSR A : RTS | JSR C : JSR wanted : RTS
-    const rom = cart([0xd0, 0x04, ...jsr(A), ...RTS, ...jsr(C), ...jsr(TARGET), ...RTS])
-    const r = walkHandler(rom, AT, opts)
-    expect(r.stops.has('probeBudget')).toBe(true)
-    expect(r.reached.has('wanted')).toBe(true)
+    const rom = blankRom()
+    rom.writeAt(AT, [0xd0, 0x04, ...jsr(A), ...RTS, ...jsr(C), ...jsr(TARGET), ...RTS])
+    build(rom)
+    rom.writeAt(TARGET, RTS)
+    const r = whole(rom, { probeBudget: 100 })
+    expect(r.stops).toContain('probeBudget')
+    expect(r.reached.map(([k]) => k)).toEqual(['wanted'])
+  })
+
+  it('the budget boundary is exact, for a fresh callee and for a remembered one', () => {
+    // N NOPs then RTS is N + 1 steps: that budget decides, one less refuses.
+    const fresh = (budget: number) => {
+      const rom = blankRom()
+      rom.writeAt(AT, [...jsr(B), ...jsr(TARGET), ...RTS])
+      rom.writeAt(B, [...nops(40), ...RTS])
+      rom.writeAt(TARGET, RTS)
+      return whole(rom, { probeBudget: budget })
+    }
+    expect(fresh(41).stops).not.toContain('probeBudget')
+    expect(fresh(41).reached.map(([k]) => k)).toEqual(['wanted'])
+    expect(fresh(40).stops).toContain('probeBudget')
+
+    // A = JSR B : RTS after B is remembered: 1 + B's 61 + 1 = 63.
+    const remembered = (budget: number) => {
+      const rom = blankRom()
+      rom.writeAt(AT, [...jsr(B), ...jsr(A), ...jsr(TARGET), ...RTS])
+      rom.writeAt(A, [...jsr(B), ...RTS])
+      rom.writeAt(B, [...nops(60), ...RTS])
+      rom.writeAt(TARGET, RTS)
+      return whole(rom, { probeBudget: budget })
+    }
+    expect(remembered(63).stops).not.toContain('probeBudget')
+    expect(remembered(62).stops).toContain('probeBudget')
   })
 })
 
