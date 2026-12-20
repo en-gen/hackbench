@@ -236,7 +236,10 @@ describe.skipIf(!romsPresent)('the classification as the six carts hold it', () 
     }
     // Measured 1424-1473 on seven carts (one run, one machine); the default
     // keeps at least 2x over the worst.
+    // Empty-list tripwire: no carts measured would pass the loop below.
+    expect(Object.keys(peaks).length).toBeGreaterThan(0)
     for (const [name, peak] of Object.entries(peaks)) {
+      expect(peak, name).toBeGreaterThan(0)
       expect(peak * 2, name).toBeLessThanOrEqual(DEFAULT_PROBE_BUDGET)
     }
   })

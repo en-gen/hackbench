@@ -100,6 +100,57 @@ describe('a remembered callee cannot overdraw the budget into a decision (F2)', 
   })
 })
 
+describe('the budget boundary after a remembered callee is exact (C5)', () => {
+  const A = 0x03a000
+  const B = 0x03a100
+
+  it('a hit that lands exactly on the budget still decides, in either order', () => {
+    // B: 59 NOPs then JML [$0000] (own 60, never returns). A: JSR B (own 1).
+    // A's whole charge is 61, which a budget of 61 allows.
+    const build = (first: number, second: number) => {
+      const rom = blankRom()
+      rom.writeAt(B, [...nops(59), 0xdc, 0x00, 0x00])
+      rom.writeAt(A, [...jsr(B), ...RTS])
+      rom.writeAt(AT, [0xd0, 0x04, ...jsr(first), ...RTS, ...jsr(second), ...RTS])
+      return rom
+    }
+    for (const [first, second] of [
+      [B, A],
+      [A, B],
+    ]) {
+      const r = whole(build(first, second), { probeBudget: 61 })
+      expect(r.stops).toContain('nonReturningCall')
+      expect(r.stops).not.toContain('probeBudget')
+    }
+  })
+})
+
+describe('probePeak reports the largest top-level charge (C9)', () => {
+  const at = (i: number) => 0x03a000 + i * 0x20
+
+  it('equals the steps of a single fresh probe, and moves with its size', () => {
+    const peakFor = (levels: number) => {
+      const rom = blankRom()
+      rom.writeAt(AT, [...jsr(at(0)), ...jsr(TARGET), ...RTS])
+      for (let i = 0; i < levels; i++) {
+        const calls = i === levels - 1 ? [] : [...jsr(at(i + 1)), ...jsr(at(i + 1))]
+        rom.writeAt(at(i), [...calls, ...RTS])
+      }
+      rom.writeAt(TARGET, RTS)
+      const r = walkHandler(rom, AT, { watch, callDepth: 0 })
+      return { peak: r.probePeak, steps: r.probeSteps }
+    }
+    const small = peakFor(4)
+    const big = peakFor(18)
+    // One fresh top-level probe: nothing is remembered, so charge equals steps.
+    expect(big.peak).toBe(big.steps)
+    expect(small.peak).toBe(small.steps)
+    // Each level adds JSR, JSR, RTS and the last adds one RTS.
+    expect(small.peak).toBe(3 * 3 + 1)
+    expect(big.peak).toBe(17 * 3 + 1)
+  })
+})
+
 describe('stops keep the order a first-arrival walk gives them (F3)', () => {
   it('callDepth stays ahead of a later computedJump in the same walk', () => {
     const A = 0x03a000
