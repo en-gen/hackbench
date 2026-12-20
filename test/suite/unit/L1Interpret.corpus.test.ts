@@ -14,13 +14,23 @@ import { EXECUTE_PTR_LONG_SHA256 } from '../../../src/rom/objectHandlers/interpr
 import { hasRom, freshRom, VANILLA } from '../support/corpus'
 import {
   sweep,
+  sweepWide,
+  sweepFilled,
+  FILLS,
+  WIDE_PLACEMENTS,
   caseCount,
   dispatcherTilesets,
   caseName,
   hex6,
   type DiffRun,
 } from '../support/l1Differential'
-import { tally, KNOWN_DISAGREEMENTS, KNOWN_REFUSALS, type Tally } from '../support/l1AllowList'
+import {
+  tally,
+  KNOWN_DISAGREEMENTS,
+  KNOWN_REFUSALS,
+  KNOWN_WIDE,
+  type Tally,
+} from '../support/l1AllowList'
 
 /** ExecutePtrLong in the vanilla cart (bank_00.asm:864). */
 const EXECUTE_PTR_LONG = 0x0086fa
@@ -66,3 +76,49 @@ describe.skipIf(!hasRom(VANILLA))('interpret vs the ports, vanilla (#351)', () =
     expect(t.refusals).toEqual(KNOWN_REFUSALS)
   })
 })
+
+/** The wide columns (#1445): a few cases, blank and on both fills, so they stay in test:unit. */
+describe.skipIf(!hasRom(VANILLA))(
+  'interpret vs the ports, wide columns and filled grids (#1445)',
+  () => {
+    let blank: DiffRun[] = []
+    let runs: DiffRun[] = []
+    let t: Tally
+
+    beforeAll(() => {
+      const rom = freshRom(VANILLA)
+      blank = sweepWide(rom)
+      runs = [...blank, ...FILLS.flatMap(f => sweepFilled(rom, blank, f))]
+      t = tally(runs, caseName, KNOWN_WIDE, [])
+    }, 60_000)
+
+    it('ran every wide case on the blank grid and both fills, none refused', () => {
+      const want = WIDE_PLACEMENTS.reduce((n, p) => n + p.cols.length, 0)
+      expect(blank.length).toBe(want)
+      expect(runs.length).toBe(want * 3)
+      expect(runs.filter(r => r.refusal !== null)).toEqual([])
+    })
+
+    it('has no disagreement outside the wide allow-list', () => {
+      expect(t.unexpected).toEqual([])
+      expect(t.unexplainedRefusals).toEqual([])
+    })
+
+    it('absorbs exactly the measured cases under each wide entry', () => {
+      expect(t.disagreements).toEqual(
+        KNOWN_WIDE.map(k => ({ routine: hex6(k.routine), why: k.why, expect: k.expect })),
+      )
+    })
+
+    it.each([
+      ['col 8', [0x0deb6a, 0x0dc2e9]],
+      ['cols 10-14', [0x0deabf]],
+      ['col 14', [0x0dc31e]],
+    ])('turns red without the %s rows', (_g, leaves) => {
+      const without = KNOWN_WIDE.filter(k => !leaves.includes(k.routine))
+      const lines = tally(runs, caseName, without, []).unexpected
+      expect(lines.length).toBeGreaterThan(0)
+      expect(lines.every(l => leaves.some(a => l.includes(hex6(a))))).toBe(true)
+    })
+  },
+)
