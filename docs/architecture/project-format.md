@@ -101,15 +101,27 @@ portable: clone the project on another machine and undo still works, with no
 dependency on the machine that made the edit.
 
 Undo does not delete. A layer taken off the stack moves to `ops/redo/`, same
-format and same naming, so a redo survives closing the project. It nests
-inside `ops/` so everything op-shaped lives under one directory, and the
-applied-stack reader is unaffected because it filters to `.json` and a
-directory is not one.
+format and same naming, so a redo survives closing the project. Undo and redo
+are each ONE rename between the two folders, so a failure leaves the layer in
+exactly one of them. The folder nests inside `ops/` so everything op-shaped
+lives under one directory, and the applied-stack reader is unaffected because
+it filters to `.json` and a directory is not one.
 
-A new edit writes its layer as `NNNN.json.tmp`, clears `ops/redo/`, then renames the
-file to `NNNN.json`. A write that fails before the clear therefore keeps the redo
-history, and a stray `.tmp` after a crash is not a layer (the reader keeps an
-exact `.json` suffix).
+A new edit stages its layer as a flushed `NNNN.json.<pid>.tmp`, renames
+`ops/redo/` aside to `ops/redo.gone.<id>/`, renames the temp file to
+`NNNN.json` (retrying the short Windows locks), then deletes the aside on a
+best-effort basis. A failure before the commit puts the redo folder back, so a
+refused edit changes nothing on disk. A stray `.tmp` after a crash is not a
+layer (the reader keeps an exact `.json` suffix), and a leftover aside folder
+is never read and is swept on the next open.
+
+File names are numeric: the next one is one past the highest on disk (a gap
+cannot make a write land on an existing layer), padded to at least four
+digits, and layers sort by value so `10000.json` follows `9999.json`. A layer
+found in both folders (a pull, a crash in an older build) keeps its applied
+copy; opening removes the redo copy. A folder that cannot be read, other than
+"not found", refuses the edit rather than reading as empty. There is no lock
+between two processes on one project (#658 case 1 remains).
 
 A project created before `ops/` existed reads back as an empty stack rather
 than an error.

@@ -27,6 +27,7 @@
 import * as fs from 'fs'
 import * as path from 'path'
 import { Layer, Op } from './WorkingRom'
+import { renameWithRetry, writeFileAtomic, writeTempFile } from './atomicWrite'
 import type { GfxCharEdit } from '../rom/GfxLayer'
 
 export const OPS_DIR = 'ops'
@@ -41,13 +42,68 @@ function redoDir(projectDirectory: string): string {
   return path.join(opsDir(projectDirectory), REDO_DIR)
 }
 
-/** Layer files in one area, in stack order. A subdirectory has no extension. */
+/** Where `clearRedo` moves `ops/redo/` aside; a name starting this way is never a layer area. */
+const ASIDE_PREFIX = 'redo.gone'
+
+const NUMBERED = /^(\d+)\.json$/
+
+/** Digits without leading zeros: an exact numeric key at any length. */
+const digitsOf = (name: string): string | undefined => {
+  const m = NUMBERED.exec(name)
+  return m ? m[1].replace(/^0+(?=\d)/, '') : undefined
+}
+
+/**
+ * Stack order: numbered names by value, so `10000.json` follows `9999.json`
+ * (a plain text sort puts it between `1000` and `1001`), then any other
+ * `.json` by name, as a hand-placed file always sorted after the digits.
+ */
+function compareLayerNames(a: string, b: string): number {
+  const x = digitsOf(a)
+  const y = digitsOf(b)
+  if (x !== undefined && y !== undefined) {
+    return x.length - y.length || (x < y ? -1 : x > y ? 1 : 0) || (a < b ? -1 : a > b ? 1 : 0)
+  }
+  if (x !== undefined) return -1
+  if (y !== undefined) return 1
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
+/**
+ * Layer files in one area, in stack order. A subdirectory has no extension.
+ * Only "no such directory" reads as an empty area: any other failure
+ * (permissions, a file where the folder should be) throws, because treating
+ * it as empty made the next layer take index 0000 and replace layer 0.
+ */
 function layerFiles(dir: string): string[] {
-  if (!fs.existsSync(dir)) return []
-  return fs
-    .readdirSync(dir)
-    .filter(f => f.endsWith('.json'))
-    .sort()
+  let names: string[]
+  try {
+    names = fs.readdirSync(dir)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return []
+    throw err
+  }
+  return names.filter(f => f.endsWith('.json')).sort(compareLayerNames)
+}
+
+/**
+ * The file name for the next layer in `dir`: one past the HIGHEST numbered
+ * file, not the file count, so a gap (a hand edit, a merge) cannot make the
+ * next write land on an existing layer. Padded to at least 4 digits, which
+ * is what existing projects use; a 5th digit simply makes the name longer.
+ */
+function nextLayerName(dir: string): string {
+  let max = -1n
+  for (const f of layerFiles(dir)) {
+    const d = digitsOf(f)
+    if (d !== undefined && BigInt(d) > max) max = BigInt(d)
+  }
+  return `${String(max + 1n).padStart(4, '0')}.json`
+}
+
+/** Refuses a destination that exists, so a move or commit never replaces a layer. */
+function requireAbsent(file: string): void {
+  if (fs.existsSync(file)) throw new Error(`${file} already exists; refusing to replace a layer`)
 }
 
 /**
@@ -156,11 +212,41 @@ export function isGfxCharEdit(c: unknown): boolean {
   )
 }
 
+/** Writes `layer` as the next file of `dir`, atomically (temp, flush, rename). */
 function appendTo(dir: string, layer: Layer): void {
   fs.mkdirSync(dir, { recursive: true })
-  const index = layerFiles(dir).length
-  const file = path.join(dir, `${String(index).padStart(4, '0')}.json`)
-  fs.writeFileSync(file, formatLayerFile(layer), 'utf8')
+  const file = path.join(dir, nextLayerName(dir))
+  requireAbsent(file)
+  writeFileAtomic(file, formatLayerFile(layer))
+}
+
+/**
+ * The top file of `dir`, checked to hold `expectedId`. Anything else on top
+ * (a pulled layer) is not the caller's, so this throws and touches nothing.
+ */
+function topFileHolding(dir: string, expectedId: string): string {
+  const files = layerFiles(dir)
+  const last = files[files.length - 1]
+  const file = last && path.join(dir, last)
+  const onDisk = file ? (JSON.parse(fs.readFileSync(file, 'utf8')) as Layer).id : 'nothing'
+  if (!file || onDisk !== expectedId) {
+    throw new Error(`top of ${dir} is ${onDisk}, not ${expectedId}`)
+  }
+  return file
+}
+
+/**
+ * The one crash-safe move behind undo and redo: the top file of `from`, if it
+ * holds `expectedId`, is renamed to the next name in `to`. One rename, so the
+ * layer is in exactly one area before and after, and a failure changes
+ * nothing; a copy followed by a delete could leave it in both.
+ */
+function moveTop(from: string, to: string, expectedId: string): void {
+  fs.mkdirSync(to, { recursive: true })
+  const src = topFileHolding(from, expectedId)
+  const dest = path.join(to, nextLayerName(to))
+  requireAbsent(dest)
+  renameWithRetry(src, dest)
 }
 
 /**
@@ -169,14 +255,7 @@ function appendTo(dir: string, layer: Layer): void {
  * caller's to delete, so this throws and leaves the area untouched.
  */
 function popFrom(dir: string, expectedId: string): void {
-  const files = layerFiles(dir)
-  const last = files[files.length - 1]
-  const file = last && path.join(dir, last)
-  const onDisk = file ? (JSON.parse(fs.readFileSync(file, 'utf8')) as Layer).id : 'nothing'
-  if (!file || onDisk !== expectedId) {
-    throw new Error(`top of ${dir} is ${onDisk}, not ${expectedId}`)
-  }
-  fs.unlinkSync(file)
+  fs.unlinkSync(topFileHolding(dir, expectedId))
 }
 
 export interface OpsStamp {
@@ -231,23 +310,27 @@ export interface StagedLayer {
 }
 
 /**
- * Writes the next layer as `NNNN.json.tmp`. layerFiles keeps only an exact
- * `.json` suffix, so a staged file (or one a crash leaves behind) is invisible
- * to load and to opsStamp until commitLayer renames it; a later stage at the
- * same index overwrites it.
+ * Writes the next layer to `NNNN.json.<pid>.tmp` (created exclusively,
+ * flushed, closed). layerFiles keeps only an exact `.json` suffix, so a
+ * staged file (or one a crash leaves behind) is invisible to load and to
+ * opsStamp until commitLayer renames it. A failed write removes its own temp.
  */
 export function stageLayer(projectDirectory: string, layer: Layer): StagedLayer {
   const dir = opsDir(projectDirectory)
   fs.mkdirSync(dir, { recursive: true })
-  const final = path.join(dir, `${String(layerFiles(dir).length).padStart(4, '0')}.json`)
-  const tmp = `${final}.tmp`
-  fs.writeFileSync(tmp, formatLayerFile(layer), 'utf8')
+  const final = path.join(dir, nextLayerName(dir))
+  requireAbsent(final)
+  const tmp = `${final}.${process.pid}.tmp`
+  // Same pid, so a leftover is this process's own earlier failure, never a sibling's live temp.
+  fs.rmSync(tmp, { force: true })
+  writeTempFile(tmp, formatLayerFile(layer))
   return { tmp, final }
 }
 
-/** Puts a staged layer on the stack. */
+/** Puts a staged layer on the stack, retrying the short Windows locks; refuses to replace a file. */
 export function commitLayer(staged: StagedLayer): void {
-  fs.renameSync(staged.tmp, staged.final)
+  requireAbsent(staged.final)
+  renameWithRetry(staged.tmp, staged.final)
 }
 
 /** Removes a staged layer that will not be committed. */
@@ -275,7 +358,105 @@ export function popRedoLayer(projectDirectory: string, expectedId: string): void
   popFrom(redoDir(projectDirectory), expectedId)
 }
 
+/** Undo's disk half: the top applied layer becomes the newest redo entry, in one rename. */
+export function moveLayerToRedo(projectDirectory: string, expectedId: string): void {
+  moveTop(opsDir(projectDirectory), redoDir(projectDirectory), expectedId)
+}
+
+/** Redo's disk half: the newest redo entry becomes the top applied layer, in one rename. */
+export function moveRedoToLayers(projectDirectory: string, expectedId: string): void {
+  moveTop(redoDir(projectDirectory), opsDir(projectDirectory), expectedId)
+}
+
+/**
+ * Ends the redo future by renaming `ops/redo/` aside, which is one atomic
+ * step: either all of the history is gone from `redo/` or none of it is,
+ * where a recursive delete that dies part-way strands half of it. Returns
+ * the aside directory, or undefined when there was no redo area. The caller
+ * deletes it (dropRedoAside) once the new layer has committed, or puts it back
+ * (restoreRedoAside) if the commit fails. The name is unique so a leftover
+ * aside from an earlier crash can never block this rename.
+ */
+export function setRedoAside(projectDirectory: string): string | undefined {
+  const aside = path.join(
+    opsDir(projectDirectory),
+    `${ASIDE_PREFIX}.${Date.now().toString(36)}-${process.pid}`,
+  )
+  try {
+    renameWithRetry(redoDir(projectDirectory), aside)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    throw err
+  }
+  return aside
+}
+
+/** Undoes setRedoAside: the redo history is back where it was. */
+export function restoreRedoAside(projectDirectory: string, aside: string): void {
+  renameWithRetry(aside, redoDir(projectDirectory))
+}
+
+/**
+ * Deletes an aside directory, best effort: a failure leaves a stray directory
+ * that load and opsStamp never read and sweepRedoAsides removes on the next open.
+ */
+export function dropRedoAside(aside: string): void {
+  try {
+    fs.rmSync(aside, { recursive: true, force: true })
+  } catch {
+    // Swept on the next open.
+  }
+}
+
+/** Removes every leftover aside directory under `ops/`, best effort. */
+export function sweepRedoAsides(projectDirectory: string): void {
+  const dir = opsDir(projectDirectory)
+  let names: string[]
+  try {
+    names = fs.readdirSync(dir)
+  } catch {
+    return
+  }
+  for (const n of names) if (n.startsWith(ASIDE_PREFIX)) dropRedoAside(path.join(dir, n))
+}
+
+/**
+ * Removes the redo copy of every layer that is also applied: what a crash
+ * mid-move in an older build, or a pull, can leave. Left on disk, a duplicate
+ * at the top of `redo/` makes every redo refuse (the top is not the layer
+ * redo names) and an undo write a second copy. Best effort per file.
+ */
+export function dropRedoDuplicates(projectDirectory: string): void {
+  const applied = new Set<string>()
+  for (const f of layerFiles(opsDir(projectDirectory))) {
+    const id = layerIdOf(path.join(opsDir(projectDirectory), f))
+    if (id !== undefined) applied.add(id)
+  }
+  const dir = redoDir(projectDirectory)
+  for (const f of layerFiles(dir)) {
+    const file = path.join(dir, f)
+    const id = layerIdOf(file)
+    if (id === undefined || !applied.has(id)) continue
+    try {
+      fs.unlinkSync(file)
+    } catch {
+      // Still filtered out in memory; the next open tries again.
+    }
+  }
+}
+
+/** A layer file's id, or undefined for one that is not JSON. */
+function layerIdOf(file: string): string | undefined {
+  try {
+    const id = (JSON.parse(fs.readFileSync(file, 'utf8')) as { id?: unknown }).id
+    return typeof id === 'string' ? id : undefined
+  } catch {
+    return undefined
+  }
+}
+
 /** Ends the redo future, which a new edit does. Safe when there is none. */
 export function clearRedo(projectDirectory: string): void {
-  fs.rmSync(redoDir(projectDirectory), { recursive: true, force: true })
+  const aside = setRedoAside(projectDirectory)
+  if (aside) dropRedoAside(aside)
 }

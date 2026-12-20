@@ -1,0 +1,3 @@
+### Fixed
+
+- Edit, undo and redo are crash-safe (#1440, #666, #225): undo and redo are one rename between `ops/` and `ops/redo/`, so a failure leaves a layer in exactly one place; an edit sets `ops/redo/` aside, commits, then deletes the aside, so a refused edit keeps its redo history; layers are written to a flushed temp file and renamed with the Windows retry, and a failed write removes its temp; the next layer number is one past the highest on disk and files sort numerically past 9999; a read error on `ops/` refuses the edit instead of overwriting layer 0; a layer found in both areas, or a leftover aside folder, is cleaned up on open. Unit tests with injected failures on temp directories, one machine.
