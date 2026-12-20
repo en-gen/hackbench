@@ -1576,7 +1576,7 @@ export function mapSpriteFrames(
     const withUploads = { ...model, playerGraphics: () => readMarioGraphics(rom.rom) }
     const frames = framesOf(frameRun(rom.rom, index, model, base, s, stream), s, withUploads, dynamicOf(rom.rom)) // prettier-ignore
     // Drawn by its parent on the map (the $9B a $9C carries): its tiles are the parent's, so say that, not "drew no tile".
-    // The map's reply, kept per working-copy bytes, already says so (#1443); only a map that could not be drawn runs them here.
+    // The map's reply, kept per working-copy bytes, already says so (#1443); only a reply whose compute threw runs them here.
     const dto = frames.frames.length ? undefined : (mapPicture(cache, bytes, romPath, index, s.index) ?? drawnByParent(rom.rom, stream, model, interpDrawer(rom.rom, index, model, undefined, () => base, undefined, undefined, undefined, stream), s.index)) // prettier-ignore
     return framesAnswer(frames, dto)
   } catch (err) {

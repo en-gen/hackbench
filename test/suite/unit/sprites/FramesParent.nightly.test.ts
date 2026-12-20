@@ -3,7 +3,8 @@
  * The answer (`framesAnswer`) reads only whether the sprite has `drawnBy`, so the two paths agree when that flag agrees
  * for every sprite. This sweep compares them on every sprite of every vanilla map: the map's reply against the old path,
  * `drawnByParent` over the drawer `mapSpriteFrames` built before #1443. Evidence scope: the vanilla ROM only.
- * The 14 parented sprites are the $9B rows MapSprites.test.ts lists; 24 maps answer unavailable, where the frames take the old path.
+ * The 14 parented sprites are the $9B rows MapSprites.test.ts lists. 24 maps answer unavailable: on those the model does not
+ * build, so mapSpriteFrames stops at cache.get and returns unavailable before it reaches either path.
  */
 import { describe, expect, it } from 'vitest'
 import { parseLevelSprites } from '../../../../src/rom/LevelParser'
@@ -36,7 +37,9 @@ describe.skipIf(!hasRom(VANILLA))('frames: drawn-by-parent from the map reply (#
       for (let map = 0; map < 0x200; map++) {
         const reply = mapSprites(cache, bytes, romPath(VANILLA), map)
         if (reply.status !== 'ok') {
-          // mapSpriteFrames falls back to the old path itself here: same answer by construction.
+          // The model does not build on these (cache.get), so mapSpriteFrames answers unavailable too, before either path.
+          // Its drawnByParent fallback is reached only when the model builds and the reply's compute then throws:
+          // no vanilla map does that; NeighbourScan.test.ts plants it on a synthetic ROM.
           unavailable++
           continue
         }

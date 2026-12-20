@@ -621,17 +621,23 @@ describe('companions and the neighbor run (#840)', () => {
 /** The served frames path, end to end on the scanner cart (its loader is unreadable): a $9C-like parent's child rides with it unless the parent is boxed. */
 describe('mapSpriteFrames: the parent fallback routes as the map does (#1011)', () => {
   afterEach(() => vi.restoreAllMocks())
-  const served = (parentFlags: number) => {
+  const served = (parentFlags: number, more: number[] = []) => {
     const rom = cart()
     const bytes = Uint8Array.from(rom.buffer)
     bytes[0x7fd5] = 0x20
     const at = bytes.length - 0x40
-    bytes.set([0, 0x80 | parentFlags, 0x80, SCANNER, 0x70, 0x90, QUIET, 0xff], at)
+    bytes.set([0, 0x80 | parentFlags, 0x80, SCANNER, 0x70, 0x90, QUIET, ...more, 0xff], at)
     const snes = ((at >> 15) << 16) | (0x8000 + (at & 0x7fff))
-    vi.spyOn(SmwRom.prototype, 'getLevelSpritePointer').mockReturnValue(snes)
+    const pointer = vi.spyOn(SmwRom.prototype, 'getLevelSpritePointer').mockReturnValue(snes)
     const vram = { sp1: Array.from({ length: 512 }, () => new Uint8Array(64).fill(1)) }
     const inputs = { vram, colors: COLORS, isVertical: false, screenCount: 2 }
-    return { bytes, cache: new L1ModelCache(() => ({ ok: true, inputs }) as never), rom }
+    return {
+      bytes,
+      cache: new L1ModelCache(() => ({ ok: true, inputs }) as never),
+      rom,
+      pointer,
+      snes,
+    }
   }
   const reasonOf = (parentFlags: number) => {
     const { bytes, cache } = served(parentFlags)
@@ -655,8 +661,44 @@ describe('mapSpriteFrames: the parent fallback routes as the map does (#1011)', 
     expect(ran.filter(id => id !== QUIET)).toEqual([])
   })
 
+  // The reply is read for the asked sprite only: the far companion (screen 5, out of the scanner's reach) is drawn by nobody,
+  // so it must not take the answer of the child next to the scanner.
+  it("a sprite no parent drew does not take another sprite's rides-with answer", () => {
+    const { bytes, cache } = served(0, [0x70, 0x25, QUIET]) // sp(2, QUIET, 2, 7, 5)
+    const map = mapSprites(cache, bytes, 'x.sfc', 0x104)
+    if (map.status !== 'ok') throw new Error(`map unavailable: ${map.status}`)
+    expect(map.sprites.find(s => s.index === 1)?.drawnBy).toBe(0)
+    expect(map.sprites.find(s => s.index === 2)).toMatchObject({ status: 'placeholder' })
+    expect(map.sprites.find(s => s.index === 2)?.drawnBy).toBeUndefined()
+    expect(mapSpriteFrames(cache, bytes, 'x.sfc', 0x104, 2)).toMatchObject({
+      status: 'ok',
+      frames: [],
+    })
+    expect((mapSpriteFrames(cache, bytes, 'x.sfc', 0x104, 2) as { reason?: string }).reason).not.toBe('ridesWith') // prettier-ignore
+    expect(mapSpriteFrames(cache, bytes, 'x.sfc', 0x104, 1)).toMatchObject({ reason: 'ridesWith' })
+  })
+
+  // The fallback: the model builds, but the map reply's own compute throws (here: its sprite pointer read, after the
+  // frames' own read succeeded), so the frames draw the map's sprites themselves (drawnByParent) and still say ridesWith.
+  it("when the map reply's compute throws after the model builds, the frames still find the parent", () => {
+    const { bytes, cache, pointer, snes } = served(0)
+    pointer.mockReset()
+    pointer.mockImplementationOnce(() => snes).mockImplementation(() => { throw new Error('planted: compute fails') }) // prettier-ignore
+    expect(mapSpriteFrames(cache, bytes, 'x.sfc', 0x104, 1)).toMatchObject({
+      status: 'ok',
+      reason: 'ridesWith',
+    })
+    expect(pointer).toHaveBeenCalledTimes(2) // the frames' own read, then compute's, which threw
+    // The map reply is still unavailable for these bytes (an unavailable reply is not kept), for the planted reason.
+    expect(mapSprites(cache, bytes, 'x.sfc', 0x104)).toMatchObject({ status: 'unavailable' })
+    expect(JSON.stringify(mapSprites(cache, bytes, 'x.sfc', 0x104))).toContain(
+      'planted: compute fails',
+    )
+  })
+
   // Edits, undo and redo hand out new bytes (WorkingRom.applyOnTop / withoutTop copy them); a project switch brings
-  // another cart. Each step asks for the frames before the map reloads and again after it.
+  // another ROM. Each step asks for the frames first (that call computes the map's reply for the new bytes itself), then
+  // loads the map, then asks again (now answered from the kept reply).
   it('an edit, undo, redo or project switch never answers from the bytes before it', () => {
     const plain = served(0)
     const boxed = served(0x04) // the edit: bit 2 on the parent boxes it, so nothing claims the child
@@ -671,7 +713,7 @@ describe('mapSpriteFrames: the parent fallback routes as the map does (#1011)', 
     ]
     for (const [step, bytes, path, rides] of steps) {
       const first = mapSpriteFrames(plain.cache, bytes, path, 0x104, 1) as { reason?: string }
-      expect(first.reason === 'ridesWith', `${step}, frames first`).toBe(rides)
+      expect(first.reason === 'ridesWith', `${step}, frames before the map is loaded`).toBe(rides)
       mapSprites(plain.cache, bytes, path, 0x104)
       const then = mapSpriteFrames(plain.cache, bytes, path, 0x104, 1) as { reason?: string }
       expect(then.reason === 'ridesWith', `${step}, map first`).toBe(rides)
