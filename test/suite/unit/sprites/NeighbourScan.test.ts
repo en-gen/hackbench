@@ -13,7 +13,7 @@ import { RomFile } from '../../../../src/rom/RomFile'
 import { SmwRom } from '../../../../src/rom/SmwRom'
 import { loadClasses } from '../../../../src/rom/sprites/interp/LoadClass'
 import { L1ModelCache } from '../../../../theia/extension/src/node/map-screen'
-import { mapSpriteFrames } from '../../../../theia/extension/src/node/map-sprites'
+import { mapSpriteFrames, mapSprites } from '../../../../theia/extension/src/node/map-sprites'
 import {
   NEIGHBOUR_EXTRA_BIT_REASON,
   neighboursOf,
@@ -31,6 +31,13 @@ import {
 } from '../../../../theia/extension/src/node/map-sprites'
 import { COLORS } from '../../support/mapInputs'
 import { buildSyntheticRom, SYNTHETIC_INIT_TABLE_OFFSET } from '../../support/syntheticSpriteRom'
+
+/** Which sprite ids ran (#1443): the real runOnce, recorded. */
+const ran: number[] = []
+vi.mock('../../../../src/rom/sprites/interp/SpriteRunner', async importOriginal => {
+  const real = await importOriginal<typeof import('../../../../src/rom/sprites/interp/SpriteRunner')>() // prettier-ignore
+  return { ...real, runOnce: (...a: Parameters<typeof real.runOnce>) => (ran.push(a[1]), real.runOnce(...a)) } // prettier-ignore
+})
 
 const SCANNER = 50
 const QUIET = 51
@@ -635,5 +642,39 @@ describe('mapSpriteFrames: the parent fallback routes as the map does (#1011)', 
     expect(loadClasses(served(0).rom).status).toBe('unavailable')
     expect(reasonOf(0)).toBe('ridesWith')
     for (const flags of [0x04, 0x08, 0x0c]) expect(reasonOf(flags), `flags ${flags}`).not.toBe('ridesWith') // prettier-ignore
+  })
+
+  // #1443: the map's own reply already says who drew the child, so its frames run the child alone.
+  it("with the map's sprites loaded, a child's frames run no other sprite", () => {
+    const { bytes, cache } = served(0)
+    const map = mapSprites(cache, bytes, 'x.sfc', 0x104)
+    expect(map.status === 'ok' && map.sprites.find(s => s.index === 1)?.drawnBy).toBe(0)
+    ran.length = 0
+    expect(mapSpriteFrames(cache, bytes, 'x.sfc', 0x104, 1)).toMatchObject({ reason: 'ridesWith' })
+    expect(ran.length).toBeGreaterThan(0)
+    expect(ran.filter(id => id !== QUIET)).toEqual([])
+  })
+
+  // Edits, undo and redo hand out new bytes (WorkingRom.applyOnTop / withoutTop copy them); a project switch brings
+  // another cart. Each step asks for the frames before the map reloads and again after it.
+  it('an edit, undo, redo or project switch never answers from the bytes before it', () => {
+    const plain = served(0)
+    const boxed = served(0x04) // the edit: bit 2 on the parent boxes it, so nothing claims the child
+    const copy = (b: Uint8Array) => Uint8Array.from(b)
+    const steps: [string, Uint8Array, string, boolean][] = [
+      ['open', plain.bytes, 'x.sfc', true],
+      ['edit', copy(boxed.bytes), 'x.sfc', false],
+      ['undo', copy(plain.bytes), 'x.sfc', true],
+      ['redo', copy(boxed.bytes), 'x.sfc', false],
+      ['switch', copy(plain.bytes), 'y.sfc', true],
+      ['switch back', copy(boxed.bytes), 'x.sfc', false],
+    ]
+    for (const [step, bytes, path, rides] of steps) {
+      const first = mapSpriteFrames(plain.cache, bytes, path, 0x104, 1) as { reason?: string }
+      expect(first.reason === 'ridesWith', `${step}, frames first`).toBe(rides)
+      mapSprites(plain.cache, bytes, path, 0x104)
+      const then = mapSpriteFrames(plain.cache, bytes, path, 0x104, 1) as { reason?: string }
+      expect(then.reason === 'ridesWith', `${step}, map first`).toBe(rides)
+    }
   })
 })

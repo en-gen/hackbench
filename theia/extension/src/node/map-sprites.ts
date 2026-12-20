@@ -1532,6 +1532,21 @@ export function drawnByParent(
   return drawSprites(stream, model, draw, undefined, routedFor(rom)).find(d => d.index === spriteIndex) // prettier-ignore
 }
 
+/**
+ * One sprite as the map view drew it, from `mapSprites`' reply for these bytes (#1443): a hit runs nothing, and an edit,
+ * undo, redo or project switch hands out new bytes, so it never answers for the old ones. Undefined when the map is unavailable.
+ */
+function mapPicture(
+  cache: L1ModelCache,
+  bytes: Uint8Array,
+  romPath: string,
+  index: number,
+  spriteIndex: number,
+): MapSpriteDto | undefined {
+  const r = mapSprites(cache, bytes, romPath, index)
+  return r.status === 'ok' ? r.sprites.find(d => d.index === spriteIndex) : undefined
+}
+
 /** One sprite of a map as frames: the same seed, camera and drawer the map view used, run again for this sprite alone. */
 export function mapSpriteFrames(
   cache: L1ModelCache,
@@ -1561,7 +1576,8 @@ export function mapSpriteFrames(
     const withUploads = { ...model, playerGraphics: () => readMarioGraphics(rom.rom) }
     const frames = framesOf(frameRun(rom.rom, index, model, base, s, stream), s, withUploads, dynamicOf(rom.rom)) // prettier-ignore
     // Drawn by its parent on the map (the $9B a $9C carries): its tiles are the parent's, so say that, not "drew no tile".
-    const dto = frames.frames.length ? undefined : drawnByParent(rom.rom, stream, model, interpDrawer(rom.rom, index, model, undefined, () => base, undefined, undefined, undefined, stream), s.index) // prettier-ignore
+    // The map's reply, kept per working-copy bytes, already says so (#1443); only a map that could not be drawn runs them here.
+    const dto = frames.frames.length ? undefined : (mapPicture(cache, bytes, romPath, index, s.index) ?? drawnByParent(rom.rom, stream, model, interpDrawer(rom.rom, index, model, undefined, () => base, undefined, undefined, undefined, stream), s.index)) // prettier-ignore
     return framesAnswer(frames, dto)
   } catch (err) {
     return { status: 'unavailable', reason: (err as Error).message }
