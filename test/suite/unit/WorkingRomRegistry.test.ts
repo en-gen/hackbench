@@ -856,6 +856,74 @@ describe('WorkingRomRegistry', () => {
       expect(working.redo(manifestPath).status).toBe('ok')
     })
 
+    // #1440 re-review: a same-id copy with other content is kept and hidden, never offered.
+    describe('a redo copy sharing an applied layer id', () => {
+      const keptIn = (dir: string): string[] =>
+        fs.readdirSync(path.join(dir, 'ops')).filter(f => f.startsWith('redo.kept.'))
+
+      it('P1: different content is hidden from redo and kept in redo.kept; the rest of the stack works', () => {
+        const { manifestPath, dir, mine } = editedOnce()
+        working.setWord(manifestPath, wr('$1000', '$2000'))
+        working.undo(manifestPath) // redo: [B]
+        const b = loadRedoLayers(dir)[0]
+        pushRedoLayer(dir, { ...loadLayers(dir)[0], label: 'someone else' }) // same id as applied
+        const f = fresh(manifestPath)
+        expect(f.working.redoStack.map(l => l.id)).toEqual([b.id])
+        expect(keptIn(dir)).toHaveLength(1)
+        expect(loadRedoLayers(dir).map(l => l.id)).toEqual([b.id])
+        const reg = new WorkingRomRegistry(romRegistry)
+        expect(reg.redo(manifestPath)).toMatchObject({ status: 'ok', canRedo: false })
+        expect(loadLayers(dir).map(l => l.id)).toEqual([mine, b.id])
+        expect(reg.undo(manifestPath)).toMatchObject({ status: 'ok', canRedo: true })
+        expect(keptIn(dir)).toHaveLength(1)
+      })
+
+      it('P2: a CRLF copy of an applied layer on top of a real redo is removed and the layer below is redoable', () => {
+        const { manifestPath, dir, mine } = editedOnce()
+        working.setWord(manifestPath, wr('$1000', '$2000'))
+        working.undo(manifestPath)
+        const b = loadRedoLayers(dir)[0]
+        pushRedoLayer(dir, loadLayers(dir)[0])
+        const redo = path.join(dir, 'ops', 'redo')
+        const top = fs.readdirSync(redo).sort().pop() as string
+        const text = fs.readFileSync(path.join(redo, top), 'utf8')
+        fs.writeFileSync(
+          path.join(redo, top),
+          JSON.stringify(JSON.parse(text), null, 2).replace(/\n/g, '\r\n'),
+        )
+        const f = fresh(manifestPath)
+        expect(f.working.redoStack.map(l => l.id)).toEqual([b.id])
+        expect(keptIn(dir)).toEqual([])
+        expect(loadRedoLayers(dir).map(l => l.id)).toEqual([b.id])
+        expect(new WorkingRomRegistry(romRegistry).redo(manifestPath)).toMatchObject({
+          status: 'ok',
+        })
+        expect(loadLayers(dir).map(l => l.id)).toEqual([mine, b.id])
+      })
+
+      it.each(['unlinkSync', 'renameSync'])(
+        'a failed %s leaves the file, and memory still hides it; other redo layers stay',
+        hookCall => {
+          const { manifestPath, dir } = editedOnce()
+          working.setWord(manifestPath, wr('$1000', '$2000'))
+          working.undo(manifestPath)
+          const b = loadRedoLayers(dir)[0]
+          const copy = { ...loadLayers(dir)[0] }
+          pushRedoLayer(dir, hookCall === 'renameSync' ? { ...copy, label: 'other' } : copy)
+          const before = fs.readdirSync(path.join(dir, 'ops', 'redo')).length
+          fsFault.hook = (call, target) => {
+            if (call === hookCall && target.includes(`${path.sep}redo${path.sep}`))
+              throw new Error('locked')
+          }
+          const f = fresh(manifestPath)
+          fsFault.hook = null
+          expect(f.working.redoStack.map(l => l.id)).toEqual([b.id])
+          expect(fs.readdirSync(path.join(dir, 'ops', 'redo'))).toHaveLength(before)
+          expect(new WorkingRomRegistry(romRegistry).redo(manifestPath).status).toBe('ok')
+        },
+      )
+    })
+
     it('a rename that fails once and then works: the edit succeeds (#1440 item 2)', () => {
       const { manifestPath, dir } = editedOnce()
       let failed = 0

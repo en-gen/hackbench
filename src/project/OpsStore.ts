@@ -498,64 +498,126 @@ export function sweepRedoAsides(projectDirectory: string): void {
   }
 }
 
+/** Prefix of the folder a same-id, different-content redo copy is moved to; never a layer area. */
+const KEPT_PREFIX = 'redo.kept.'
+
+/** A layer file's parsed JSON (a leading BOM ignored), or undefined when it is not a JSON object. */
+function parseLayerFile(file: string): Record<string, unknown> | undefined {
+  try {
+    const text = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')
+    const v: unknown = JSON.parse(text)
+    return typeof v === 'object' && v !== null && !Array.isArray(v)
+      ? (v as Record<string, unknown>)
+      : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Deep equality of parsed JSON: key order never matters, array order does. */
+function sameJson(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false
+  if (Array.isArray(a) !== Array.isArray(b)) return false
+  const ka = Object.keys(a as object)
+  const kb = Object.keys(b as object)
+  if (ka.length !== kb.length) return false
+  return ka.every(
+    k =>
+      Object.prototype.hasOwnProperty.call(b, k) &&
+      sameJson((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k]),
+  )
+}
+
 /**
- * Removes the redo copy of a layer only when disk proves it redundant: its
- * bytes are IDENTICAL to the applied layer file carrying the same id. What a
- * crash mid-move in an older build, or a pull, leaves is such a byte-for-byte
- * copy; left on disk at the top of `redo/` it makes every redo refuse and an
- * undo write a second copy. A redo file with a matching id but different bytes
- * is someone's other history and is kept untouched. The caller passes the ids
- * of an applied area that LOADED, so a damaged applied layer never causes a
- * redo copy to be deleted. Returns the ids proven duplicate (deleted or not,
- * so a failed unlink is still filtered in memory); best effort per file.
+ * Moves a redo file into its own new `redo.kept.<name>-<pid>-<time>` folder
+ * under `ops/`, by one rename (never copy then delete). The folder is created
+ * exclusively, so a name already taken is never reused and an earlier kept
+ * copy is never replaced; the file goes into an empty folder, so the rename
+ * overwrites nothing. Returns whether it moved; a failure leaves the file
+ * where it was and removes only the empty folder it made.
+ */
+function keepRedoCopy(projectDirectory: string, file: string): boolean {
+  const base = path.basename(file)
+  const stamp = Date.now().toString(36).padStart(7, '0')
+  for (let n = 0; n < 100; n++) {
+    const suffix = n === 0 ? stamp : `${stamp}${n.toString(36)}`
+    const folder = path.join(
+      opsDir(projectDirectory),
+      `${KEPT_PREFIX}${base}-${process.pid}-${suffix}`,
+    )
+    try {
+      fs.mkdirSync(folder)
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') continue
+      return false
+    }
+    try {
+      renameWithRetry(file, path.join(folder, base))
+      return true
+    } catch {
+      try {
+        fs.rmdirSync(folder) // empty, ours; rmdir refuses anything else
+      } catch {
+        // An empty folder left behind is harmless.
+      }
+      return false
+    }
+  }
+  return false
+}
+
+/**
+ * Settles redo files whose id is also an applied layer's. A copy proven the
+ * SAME layer (parsed JSON deep-equal to an applied file with that id, so
+ * line endings, a BOM, key order and trailing whitespace do not matter) is
+ * deleted: it is what a crash mid-move in an older build, or a pull, leaves,
+ * and offered as a redo it would refuse as stale or apply the layer twice. A
+ * copy with different parsed content, or that either side fails to parse as,
+ * is never deleted and never offered: it is moved to a `redo.kept.*` folder
+ * (keepRedoCopy), where a user can recover it by hand. The caller passes the
+ * ids of an applied area that LOADED, so a damaged applied layer never causes
+ * a redo copy to be touched. Returns every id that must be hidden from the
+ * redo stack in memory: deleted, moved, or (when delete and move both fail)
+ * left in place. Best effort per file; nothing is ever deleted without proof.
  */
 export function dropRedoDuplicates(
   projectDirectory: string,
   appliedIds: ReadonlySet<string>,
 ): Set<string> {
-  const duplicates = new Set<string>()
+  const hidden = new Set<string>()
   const redo = redoDir(projectDirectory)
   const redoFiles = layerFiles(redo)
-  if (redoFiles.length === 0 || appliedIds.size === 0) return duplicates
+  if (redoFiles.length === 0 || appliedIds.size === 0) return hidden
   const applied = opsDir(projectDirectory)
-  const appliedBytes = new Map<string, Buffer[]>()
+  const appliedLayers = new Map<string, Record<string, unknown>[]>()
   for (const f of layerFiles(applied)) {
-    const file = path.join(applied, f)
-    const id = layerIdOf(file)
-    if (id === undefined || !appliedIds.has(id)) continue
-    try {
-      appliedBytes.set(id, [...(appliedBytes.get(id) ?? []), fs.readFileSync(file)])
-    } catch {
-      // Unreadable: nothing proves a copy redundant.
-    }
+    const parsed = parseLayerFile(path.join(applied, f))
+    const id = parsed?.id
+    if (parsed === undefined || typeof id !== 'string' || !appliedIds.has(id)) continue
+    appliedLayers.set(id, [...(appliedLayers.get(id) ?? []), parsed])
   }
   for (const f of redoFiles) {
     const file = path.join(redo, f)
-    const id = layerIdOf(file)
-    if (id === undefined) continue
-    let bytes: Buffer
-    try {
-      bytes = fs.readFileSync(file)
-    } catch {
-      continue
-    }
-    if (!appliedBytes.get(id)?.some(b => b.equals(bytes))) continue
-    duplicates.add(id)
-    try {
-      fs.unlinkSync(file)
-    } catch {
-      // Still filtered out in memory; the next open tries again.
+    const parsed = parseLayerFile(file)
+    const id = parsed?.id
+    if (parsed === undefined || typeof id !== 'string' || !appliedIds.has(id)) continue
+    hidden.add(id)
+    if (appliedLayers.get(id)?.some(l => sameJson(l, parsed))) {
+      try {
+        fs.unlinkSync(file)
+      } catch {
+        // Still hidden in memory; the next open tries again.
+      }
+    } else {
+      keepRedoCopy(projectDirectory, file)
     }
   }
-  return duplicates
+  return hidden
 }
 
 /** A layer file's id as written in its JSON, or undefined for one that is not JSON or has no string id. */
 function layerIdOf(file: string): string | undefined {
-  try {
-    const id = (JSON.parse(fs.readFileSync(file, 'utf8')) as { id?: unknown }).id
-    return typeof id === 'string' ? id : undefined
-  } catch {
-    return undefined
-  }
+  const id = parseLayerFile(file)?.id
+  return typeof id === 'string' ? id : undefined
 }

@@ -3,7 +3,7 @@
  * Fully committed: `old` travels with `address` and `new` (docs/glossary.md,
  * "Op"), so a layer file is self-contained and portable across machines.
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import * as fs from 'fs'
 import * as path from 'path'
 import * as os from 'os'
@@ -26,6 +26,26 @@ import {
 } from '../../../src/project/OpsStore'
 import { Layer } from '../../../src/project/WorkingRom'
 import { appendLayer, pushRedoLayer } from '../support/opsFixtures'
+import { loadTimeout } from '../support/loadTimeout'
+
+vi.setConfig({ testTimeout: loadTimeout(30_000), hookTimeout: loadTimeout(30_000) })
+
+/** `fsFault.hook`, when set, runs before each wrapped call and may throw (a failed delete or move). */
+const fsFault = vi.hoisted(() => ({
+  hook: null as null | ((call: string, target: string) => void),
+}))
+vi.mock('fs', async importOriginal => {
+  const actual = await importOriginal<typeof import('fs')>()
+  const wrapped: Record<string, unknown> = { ...actual }
+  for (const name of ['unlinkSync', 'renameSync', 'mkdirSync'] as const) {
+    const real = actual[name] as (...args: unknown[]) => unknown
+    wrapped[name] = (...args: unknown[]) => {
+      fsFault.hook?.(name, String(args[0]))
+      return real(...args)
+    }
+  }
+  return { ...wrapped, default: wrapped }
+})
 
 let tmp: string
 
@@ -569,18 +589,27 @@ describe('OpsStore redo area', () => {
     })
 
     it('keeps non-layer names ending .<our pid>.tmp, and temps of pid 0 or an unsafe pid', () => {
-      fs.mkdirSync(ops(), { recursive: true })
-      const kept = [
-        `draft.json.${process.pid}.tmp`,
-        `0003.json.${process.pid}.bak.tmp`,
-        `notes.${process.pid}.tmp`,
-        '0003.json.0.tmp',
-        '0004.json.99999999999999999999.tmp',
-      ]
-      for (const n of kept) fs.writeFileSync(path.join(ops(), n), 'x')
-      fs.writeFileSync(path.join(ops(), `0005.json.${process.pid}.tmp`), 'x')
-      sweepRedoAsides(tmp)
-      expect(fs.readdirSync(ops()).sort()).toEqual([...kept].sort())
+      // kill reports every pid gone, so only the explicit guard keeps these two.
+      const kill = vi.spyOn(process, 'kill').mockImplementation(() => {
+        throw Object.assign(new Error('gone'), { code: 'ESRCH' })
+      })
+      try {
+        fs.mkdirSync(ops(), { recursive: true })
+        const kept = [
+          `draft.json.${process.pid}.tmp`,
+          `0003.json.${process.pid}.bak.tmp`,
+          `notes.${process.pid}.tmp`,
+          '0003.json.0.tmp',
+          '0004.json.99999999999999999999.tmp',
+        ]
+        for (const n of kept) fs.writeFileSync(path.join(ops(), n), 'x')
+        fs.writeFileSync(path.join(ops(), `0005.json.${process.pid}.tmp`), 'x')
+        fs.writeFileSync(path.join(ops(), '0006.json.4242.tmp'), 'x') // a plain dead pid IS swept
+        sweepRedoAsides(tmp)
+        expect(fs.readdirSync(ops()).sort()).toEqual([...kept].sort())
+      } finally {
+        kill.mockRestore()
+      }
     })
 
     // The generated shape of a dead folder is owned by HackBench, even if a user typed it.
@@ -612,20 +641,199 @@ describe('OpsStore redo area', () => {
     expect(loadRedoLayers(tmp).map(l => l.id)).toEqual(['X'])
   })
 
-  it('dropRedoDuplicates keeps a same-id redo copy whose ops differ, untouched', () => {
-    appendLayer(tmp, layer('A'))
-    const other: Layer = { ...layer('A'), label: 'a different history' }
-    pushRedoLayer(tmp, other)
-    const file = path.join(
-      tmp,
-      OPS_DIR,
-      REDO_DIR,
-      fs.readdirSync(path.join(tmp, OPS_DIR, REDO_DIR))[0],
+  describe('dropRedoDuplicates: same layer by parsed content, else kept aside', () => {
+    const redoDirPath = (): string => path.join(tmp, OPS_DIR, REDO_DIR)
+    const keptDirs = (): string[] =>
+      fs.readdirSync(path.join(tmp, OPS_DIR)).filter(f => f.startsWith('redo.kept.'))
+    const redoNames = (): string[] =>
+      fs.existsSync(redoDirPath()) ? fs.readdirSync(redoDirPath()) : []
+    /** Writes `text` as the next redo file, as a pulled copy would arrive. */
+    const putRedo = (text: string | Buffer): string => {
+      fs.mkdirSync(redoDirPath(), { recursive: true })
+      const n = String(redoNames().length).padStart(4, '0')
+      const file = path.join(redoDirPath(), `${n}.json`)
+      fs.writeFileSync(file, text)
+      return file
+    }
+    const A = (): string => JSON.stringify(layer('A'), null, 2)
+
+    it('keeps and hides a same-id copy with different content, in redo.kept, and the rest still works', () => {
+      appendLayer(tmp, layer('A'))
+      pushRedoLayer(tmp, layer('X'))
+      const other: Layer = { ...layer('A'), label: 'a different history' }
+      const file = putRedo(JSON.stringify(other))
+      const before = fs.readFileSync(file)
+      expect([...dropRedoDuplicates(tmp, new Set(['A']))]).toEqual(['A'])
+      expect(loadRedoLayers(tmp).map(l => l.id)).toEqual(['X'])
+      expect(fs.existsSync(file)).toBe(false)
+      const kept = keptDirs()
+      expect(kept).toHaveLength(1)
+      expect(kept[0]).toMatch(new RegExp(`^redo\\.kept\\.0001\\.json-${process.pid}-[0-9a-z]{7,}$`))
+      expect(fs.readFileSync(path.join(tmp, OPS_DIR, kept[0], '0001.json')).equals(before)).toBe(
+        true,
+      )
+      // load, stamp and sweep ignore the folder; undo/redo of the rest works.
+      const stamp = opsStamp(tmp)
+      sweepRedoAsides(tmp)
+      expect(opsStamp(tmp)).toEqual(stamp)
+      expect(keptDirs()).toEqual(kept)
+      moveRedoToLayers(tmp, 'X')
+      expect(loadLayers(tmp).map(l => l.id)).toEqual(['A', 'X'])
+      moveLayerToRedo(tmp, 'X')
+      expect(loadRedoLayers(tmp).map(l => l.id)).toEqual(['X'])
+    })
+
+    it.each([
+      ['CRLF and indentation', () => A().replace(/\n/g, '\r\n')],
+      ['a BOM', () => '\uFEFF' + A()],
+      [
+        'reordered keys',
+        () => JSON.stringify({ ops: layer('A').ops, label: layer('A').label, id: 'A' }),
+      ],
+      ['trailing whitespace', () => A() + '\n\n  '],
+    ])(
+      'deletes a copy that differs only by %s, and the redo below it stays redoable',
+      (_n, text) => {
+        appendLayer(tmp, layer('A'))
+        pushRedoLayer(tmp, layer('R'))
+        putRedo(text())
+        expect([...dropRedoDuplicates(tmp, new Set(['A']))]).toEqual(['A'])
+        expect(redoNames()).toHaveLength(1)
+        expect(keptDirs()).toEqual([])
+        expect(loadRedoLayers(tmp).map(l => l.id)).toEqual(['R'])
+        moveRedoToLayers(tmp, 'R')
+      },
     )
-    const before = fs.readFileSync(file)
-    expect(dropRedoDuplicates(tmp, new Set(['A'])).size).toBe(0)
-    expect(fs.readFileSync(file).equals(before)).toBe(true)
-    expect(loadRedoLayers(tmp)).toEqual([other])
+
+    it('deletes the applied bytes plus a trailing newline', () => {
+      appendLayer(tmp, layer('A'))
+      const applied = path.join(
+        tmp,
+        OPS_DIR,
+        fs.readdirSync(path.join(tmp, OPS_DIR)).find(f => f.endsWith('.json')) as string,
+      )
+      putRedo(fs.readFileSync(applied, 'utf8') + '\n')
+      dropRedoDuplicates(tmp, new Set(['A']))
+      expect(redoNames()).toEqual([])
+      expect(keptDirs()).toEqual([])
+    })
+
+    it('deletes a copy of a gfx layer, and keeps a gfx copy with different pixels', () => {
+      const gfx = (v: number): Layer => ({
+        id: 'G',
+        label: 'g',
+        kind: 'gfx',
+        chars: [{ file: 1, tile: 2, pixels: [{ x: 0, y: 0, value: v }] }],
+      })
+      appendLayer(tmp, gfx(1))
+      putRedo(JSON.stringify(gfx(1), null, 4))
+      dropRedoDuplicates(tmp, new Set(['G']))
+      expect(redoNames()).toEqual([])
+      putRedo(JSON.stringify(gfx(2)))
+      dropRedoDuplicates(tmp, new Set(['G']))
+      expect(redoNames()).toEqual([])
+      expect(keptDirs()).toHaveLength(1)
+    })
+
+    it('never treats a copy that fails to parse or validate as the same layer: kept and hidden', () => {
+      appendLayer(tmp, layer('A'))
+      const broken = putRedo(JSON.stringify({ id: 'A', label: 'x' })) // parses, no ops
+      dropRedoDuplicates(tmp, new Set(['A']))
+      expect(fs.existsSync(broken)).toBe(false)
+      expect(keptDirs()).toHaveLength(1)
+      // Not JSON at all: no id to match, so it is not touched and not deleted.
+      const junk = putRedo('{ not json')
+      dropRedoDuplicates(tmp, new Set(['A']))
+      expect(fs.readFileSync(junk, 'utf8')).toBe('{ not json')
+    })
+
+    it('never counts an applied file that is not a layer as the same: kept', () => {
+      appendLayer(tmp, layer('A'))
+      const applied = path.join(tmp, OPS_DIR, '0000.json')
+      const same = putRedo(fs.readFileSync(applied))
+      fs.writeFileSync(applied, '{ broken')
+      dropRedoDuplicates(tmp, new Set(['A'])) // ids say A loaded, but no file proves it
+      expect(fs.existsSync(same)).toBe(false) // never deleted: moved aside
+      expect(keptDirs()).toHaveLength(1)
+    })
+
+    it('a failed unlink deletes nothing and still hides the id', () => {
+      appendLayer(tmp, layer('A'))
+      const file = putRedo(A())
+      fsFault.hook = call => {
+        if (call === 'unlinkSync') throw new Error('locked')
+      }
+      try {
+        expect([...dropRedoDuplicates(tmp, new Set(['A']))]).toEqual(['A'])
+      } finally {
+        fsFault.hook = null
+      }
+      expect(fs.existsSync(file)).toBe(true)
+    })
+
+    it('a failed move leaves the original in place, deletes nothing, and still hides the id', () => {
+      appendLayer(tmp, layer('A'))
+      const file = putRedo(JSON.stringify({ ...layer('A'), label: 'other' }))
+      const before = fs.readFileSync(file)
+      const calls: string[] = []
+      fsFault.hook = call => {
+        calls.push(call)
+        if (call === 'renameSync') throw Object.assign(new Error('nope'), { code: 'EXDEV' })
+      }
+      try {
+        expect([...dropRedoDuplicates(tmp, new Set(['A']))]).toEqual(['A'])
+      } finally {
+        fsFault.hook = null
+      }
+      expect(calls).not.toContain('unlinkSync')
+      expect(fs.readFileSync(file).equals(before)).toBe(true)
+      expect(keptDirs()).toEqual([]) // the empty folder it made is removed
+    })
+
+    it('a failure to create the folder keeps the original in place', () => {
+      appendLayer(tmp, layer('A'))
+      const file = putRedo(JSON.stringify({ ...layer('A'), label: 'other' }))
+      fsFault.hook = call => {
+        if (call === 'mkdirSync') throw Object.assign(new Error('denied'), { code: 'EACCES' })
+      }
+      try {
+        expect([...dropRedoDuplicates(tmp, new Set(['A']))]).toEqual(['A'])
+      } finally {
+        fsFault.hook = null
+      }
+      expect(fs.existsSync(file)).toBe(true)
+    })
+
+    it('never overwrites an earlier kept copy: a taken folder name gets another', () => {
+      appendLayer(tmp, layer('A'))
+      const now = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000)
+      try {
+        const first = putRedo(JSON.stringify({ ...layer('A'), label: 'one' }))
+        dropRedoDuplicates(tmp, new Set(['A']))
+        expect(fs.existsSync(first)).toBe(false)
+        const keptFirst = keptDirs()
+        const bytes = fs.readFileSync(path.join(tmp, OPS_DIR, keptFirst[0], '0000.json'))
+        // Same name, pid and clock: the generated folder name collides.
+        putRedo(JSON.stringify({ ...layer('A'), label: 'two' }))
+        dropRedoDuplicates(tmp, new Set(['A']))
+        const all = keptDirs()
+        expect(all).toHaveLength(2)
+        expect(
+          fs.readFileSync(path.join(tmp, OPS_DIR, keptFirst[0], '0000.json')).equals(bytes),
+        ).toBe(true)
+        for (const d of all)
+          expect(fs.readdirSync(path.join(tmp, OPS_DIR, d))).toEqual(['0000.json'])
+      } finally {
+        now.mockRestore()
+      }
+    })
+
+    it('does nothing for an id that is not applied, whatever else is in redo', () => {
+      appendLayer(tmp, layer('A'))
+      pushRedoLayer(tmp, layer('X'))
+      expect(dropRedoDuplicates(tmp, new Set(['A'])).size).toBe(0)
+      expect(loadRedoLayers(tmp).map(l => l.id)).toEqual(['X'])
+    })
   })
 
   // Documented placement: numbers by value (leading zeros ignored), then any

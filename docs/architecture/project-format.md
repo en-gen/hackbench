@@ -146,9 +146,18 @@ looks like a genuine hidden one. Moving it back by hand would bring back stale
 history. To tell: compare its layer ids with those in `ops/` and `ops/redo/`;
 if all of them appear there, it is stale and can be deleted.
 
-A redo copy found next to an applied layer with the same id is deleted only
-when its bytes are identical to the applied file; a same-id file with different
-content is kept untouched.
+A redo copy found next to an applied layer with the same id is the same layer
+when its PARSED content equals the applied file's (the JSON values, so line
+endings, a BOM, key order and trailing whitespace do not matter); only then is
+it deleted. A same-id copy with different content, or one that fails to parse
+or validate on either side, is never deleted and never offered as a redo: it is
+moved by one rename into its own `ops/redo.kept.<name>-<pid>-<time>` folder
+(created exclusively, so an earlier kept copy is never replaced). If the move
+fails the file stays in `ops/redo/` and is hidden from the redo stack in memory
+for that read. Load, the stamp and the open sweep ignore `redo.kept.*` folders,
+and nothing deletes them. To recover a kept copy by hand, rename the file inside
+the folder to the next free number in `ops/redo/` (or `ops/`), keeping a
+different layer id if the project already holds that id.
 
 Known cost: a slow read parses each layer file twice (once to load, once for
 the id check); PR 2 (#1442) removes the second parse.
@@ -161,7 +170,7 @@ File names are numeric: the next one is one past the highest on disk (a gap
 cannot make a write land on an existing layer), padded to at least four
 digits, and layers sort by value so `10000.json` follows `9999.json`. A layer
 found in both folders (a pull, a crash in an older build) keeps its applied
-copy; opening removes the redo copy, but only after the applied folder has
+copy; opening settles the redo copy (above), but only after the applied folder has
 loaded (a damaged applied layer fails the open and keeps every redo copy). A folder that cannot be read, other than
 "not found", refuses the edit rather than reading as empty. There is no lock
 between two processes on one project (#658 case 1 remains).
