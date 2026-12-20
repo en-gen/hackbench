@@ -21,6 +21,7 @@ const AT = 0x038000
 const TARGET = 0x039000
 const watch = new Map([[TARGET, 'wanted']])
 const jsr = (t: number) => [0x20, t & 0xff, (t >> 8) & 0xff]
+const jsl = (t: number) => [0x22, t & 0xff, (t >> 8) & 0xff, (t >> 16) & 0xff]
 const RTS = [0x60]
 
 describe('the return probe shares one step budget (#1438)', () => {
@@ -37,7 +38,7 @@ describe('the return probe shares one step budget (#1438)', () => {
    */
   function chain(depth: number, branching: number): RomFile {
     const rom = blankRom()
-    rom.writeAt(AT, [...jsr(at(0)), ...RTS])
+    rom.writeAt(AT, [...jsl(at(0)), ...RTS])
     for (let i = 0; i < depth; i++) {
       const next = at((i + 1) % depth)
       const body =
@@ -52,7 +53,7 @@ describe('the return probe shares one step budget (#1438)', () => {
     ['18 levels, every level branching', 18, 18],
     ['64 levels, the top 16 branching', 64, 16],
   ])('%s: total steps stay within one budget', (_name, depth, branching) => {
-    const r = probe(chain(depth, branching))
+    const r = probe(chain(depth, branching)); 
     expect(r.probeSteps).toBeLessThanOrEqual(DEFAULT_PROBE_BUDGET)
   })
 

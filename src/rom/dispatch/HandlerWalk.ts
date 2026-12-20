@@ -113,9 +113,10 @@ const SPRITE_NUMBER_DP = 0x9e
 
 const DEFAULT_CALL_DEPTH = 3
 export const DEFAULT_INSN_BUDGET = 6000
-/** Distinct `(address, M, X)` states one probe may decode, counted across
- *  every branch side rather than along one line. Exhausting it REFUSES.
- *  The six carts need 159. */
+/** Steps one top-level probe may take, counted across every branch side and
+ *  every nested call rather than along one line or per call. Exhausting it
+ *  REFUSES. The six carts needed at most 159 in one call under the old
+ *  per-call counter; the shared total is checked by the corpus tests. */
 export const DEFAULT_PROBE_BUDGET = 1500
 /** Nested calls one probe may follow before refusing. Unbounded, this was
  *  the one recursion `callDepth` did not cover, and a 4000-call chain threw
@@ -192,6 +193,9 @@ export interface WalkResult {
   readonly tileStores: readonly TileStore[]
   readonly stops: ReadonlySet<WalkStop>
   readonly instructionsDecoded: number
+  /** Steps every return probe in this walk spent, summed. Reported so a
+   *  test can bound the work by counting rather than timing it. */
+  readonly probeSteps: number
 }
 
 export interface WalkOptions {
@@ -202,7 +206,8 @@ export interface WalkOptions {
    *  not soundness: the call is still probed for whether it returns. */
   readonly callDepth?: number
   readonly insnBudget?: number
-  /** Per-call ceilings for the return-reachability probe. Exceeding either
+  /** Ceilings for the return-reachability probe (steps shared by the whole
+   *  probe, depth of nesting). Exceeding either
    *  refuses the call rather than assuming it comes back. */
   readonly probeBudget?: number
   readonly probeDepth?: number
@@ -292,6 +297,13 @@ interface ProbeCtx {
   readonly onStack: Set<number>
   readonly budget: number
   readonly maxDepth: number
+  /** Steps the probe in progress may still take. ONE counter for the whole
+   *  recursion, refilled by each top-level call: a per-call counter let a
+   *  chain of branching calls re-walk its callees at every level, so the
+   *  cost doubled per level (#1438). */
+  stepsLeft: number
+  /** Steps spent by every probe in this walk, for `WalkResult.probeSteps`. */
+  totalSteps: number
 }
 
 /**
@@ -305,7 +317,11 @@ interface ProbeCtx {
  * subroutine does, and every verdict resting on that assumption is left
  * out of the memo so the answer cannot depend on call order. A cycle that
  * closes WITHIN one probe is not a return; `seen` breaks it without one.
- * Both ceilings refuse rather than decide.
+ * Both ceilings refuse rather than decide. The step ceiling is shared by
+ * the whole recursion, so work is bounded by `budget` per top-level call
+ * however the calls branch. Verdicts that were cut short by the depth cap
+ * or a cycle are still not remembered; bounding the shared work is what
+ * keeps that affordable.
  * `docs/sprites/sprite-gfx-routine-reading.md` section 2.
  */
 function probeReturns(
@@ -315,6 +331,7 @@ function probeReturns(
   x0: boolean,
   depth: number,
 ): ProbeResult {
+  if (depth === 0) ctx.stepsLeft = ctx.budget
   const key = stateKey(target, m0, x0)
   const cached = ctx.memo.get(key)
   if (cached !== undefined) return { verdict: cached, provisional: false }
@@ -326,7 +343,6 @@ function probeReturns(
   ctx.onStack.add(key)
   const seen = new Set<number>()
   const queue: Array<[number, boolean, boolean]> = [[target, m0, x0]]
-  let steps = 0
   let provisional = false
   let sawReturn = false
   /** The first refusal met. Held rather than returned so that a return
@@ -337,10 +353,12 @@ function probeReturns(
   outer: while (queue.length > 0) {
     let [addr, m, x] = queue.shift()!
     for (;;) {
-      if (steps++ >= ctx.budget) {
+      if (ctx.stepsLeft <= 0) {
         refusal ??= 'budget'
         break outer
       }
+      ctx.stepsLeft--
+      ctx.totalSteps++
       const k = stateKey(addr, m, x)
       if (seen.has(k)) break
       seen.add(k)
@@ -390,6 +408,9 @@ function probeReturns(
 
   ctx.onStack.delete(key)
   const verdict: ProbeVerdict = sawReturn ? 'returns' : (refusal ?? 'noReturn')
+  // A budget verdict says the shared counter ran dry, not that this callee
+  // is undecidable: a fresh probe with steps to spare could decide it.
+  if (verdict === 'budget') provisional = true
   if (!provisional) ctx.memo.set(key, verdict)
   return { verdict, provisional }
 }
@@ -422,6 +443,8 @@ export function walkHandler(rom: RomFile, entry: number, opts: WalkOptions): Wal
     onStack: new Set<number>(),
     budget: opts.probeBudget ?? DEFAULT_PROBE_BUDGET,
     maxDepth: opts.probeDepth ?? DEFAULT_PROBE_DEPTH,
+    stepsLeft: 0,
+    totalSteps: 0,
   }
   // Keyed on address AND flag state: the same bytes decoded under a
   // different M/X are a different instruction stream.
@@ -556,7 +579,7 @@ export function walkHandler(rom: RomFile, entry: number, opts: WalkOptions): Wal
     path(a, m, x, d)
   }
 
-  return { reached, branches, tileStores, stops, instructionsDecoded: decoded }
+  return { reached, branches, tileStores, stops, instructionsDecoded: decoded, probeSteps: probeCtx.totalSteps }
 }
 
 /**
