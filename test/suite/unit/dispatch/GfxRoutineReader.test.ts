@@ -181,7 +181,8 @@ describe.skipIf(!romsPresent)('the classification as the six carts hold it', () 
     // the two ids that refuse are $4F and $50, both `ambiguous`, so their
     // stops are discarded and no count moves. Measured thresholds, by
     // bisecting each ceiling against the default result on all six carts:
-    // the corpus needs a budget of 159 and a depth of 5.
+    // the corpus needs a depth of 5, and the shared probe budget peaked at
+    // 664 (one run, one machine; the old per-call figure of 159 is superseded).
     for (const { name, rom } of allRoms()) {
       const refused: string[] = []
       for (let id = 0; id < TILEMAP_IDS; id++) {

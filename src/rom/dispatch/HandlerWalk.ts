@@ -115,8 +115,10 @@ const DEFAULT_CALL_DEPTH = 3
 export const DEFAULT_INSN_BUDGET = 6000
 /** Steps one top-level probe may take, counted across every branch side and
  *  every nested call rather than along one line or per call. Exhausting it
- *  REFUSES. The six carts needed at most 159 in one call under the old
- *  per-call counter; the shared total is checked by the corpus tests. */
+ *  REFUSES. The budget bounds both real steps and the distinct states touched,
+ *  remembered callees counted in full. Measured peak over one top-level
+ *  probe: 869 distinct states, 409 real steps (the six carts, tilemap ids
+ *  through `walkHandler`, one run, one machine). */
 export const DEFAULT_PROBE_BUDGET = 1500
 /** Nested calls one probe may follow before refusing. Unbounded, this was
  *  the one recursion `callDepth` did not cover, and a 4000-call chain threw
@@ -287,11 +289,15 @@ interface ProbeResult {
    *  the stack. Such a verdict is correct for THIS caller and not for the
    *  next one, so it is never memoised. */
   readonly provisional: boolean
+  /** Every `(address, M, X)` state this verdict's decision touched, callees
+   *  included. A memoised verdict keeps it so a later hit can be charged the
+   *  same distinct states a fresh computation would have been. */
+  readonly states: ReadonlySet<number>
 }
 
 interface ProbeCtx {
   readonly rom: RomFile
-  readonly memo: Map<number, ProbeVerdict>
+  readonly memo: Map<number, { verdict: ProbeVerdict; states: ReadonlySet<number> }>
   /** Keys whose verdict is currently being computed, i.e. the recursion
    *  stack. Meeting one is a cycle. */
   readonly onStack: Set<number>
@@ -302,6 +308,10 @@ interface ProbeCtx {
    *  chain of branching calls re-walk its callees at every level, so the
    *  cost doubled per level (#1438). */
   stepsLeft: number
+  /** Distinct states the probe in progress has touched, callees' included
+   *  whether decided now or remembered. The budget bounds this too, so a
+   *  probe costs the same whichever callee was decided first (#1438). */
+  charged: Set<number>
   /** Steps spent by every probe in this walk, for `WalkResult.probeSteps`. */
   totalSteps: number
 }
@@ -315,7 +325,10 @@ interface ProbeCtx {
  *
  * A call already on the stack is ASSUMED to return, as a recursive
  * subroutine does, and every verdict resting on that assumption is left
- * out of the memo so the answer cannot depend on call order. A cycle that
+ * out of the memo so the answer cannot depend on call order. The budget
+ * bounds the distinct states a top-level probe touches, remembered callees
+ * counted in full, so it costs the same whichever callee was decided first.
+ * A cycle that
  * closes WITHIN one probe is not a return; `seen` breaks it without one.
  * Both ceilings refuse rather than decide. The step ceiling is shared by
  * the whole recursion, so work is bounded by `budget` per top-level call
@@ -331,16 +344,22 @@ function probeReturns(
   x0: boolean,
   depth: number,
 ): ProbeResult {
-  if (depth === 0) ctx.stepsLeft = ctx.budget
+  if (depth === 0) {
+    ctx.stepsLeft = ctx.budget
+    ctx.charged = new Set<number>()
+  }
   const key = stateKey(target, m0, x0)
   const cached = ctx.memo.get(key)
-  if (cached !== undefined) return { verdict: cached, provisional: false }
-  if (ctx.onStack.has(key)) return { verdict: 'returns', provisional: true }
+  if (cached !== undefined) {
+    return { verdict: cached.verdict, provisional: false, states: cached.states }
+  }
+  if (ctx.onStack.has(key)) return { verdict: 'returns', provisional: true, states: new Set() }
   // A depth refusal depends on how deep the caller already was, so it is
   // as context-bound as a cycle assumption and is memoised no more.
-  if (depth >= ctx.maxDepth) return { verdict: 'depth', provisional: true }
+  if (depth >= ctx.maxDepth) return { verdict: 'depth', provisional: true, states: new Set() }
 
   ctx.onStack.add(key)
+  const touched = new Set<number>()
   const seen = new Set<number>()
   const queue: Array<[number, boolean, boolean]> = [[target, m0, x0]]
   let provisional = false
@@ -353,15 +372,17 @@ function probeReturns(
   outer: while (queue.length > 0) {
     let [addr, m, x] = queue.shift()!
     for (;;) {
-      if (ctx.stepsLeft <= 0) {
+      const k = stateKey(addr, m, x)
+      if (ctx.stepsLeft <= 0 || (!ctx.charged.has(k) && ctx.charged.size >= ctx.budget)) {
         refusal ??= 'budget'
         break outer
       }
       ctx.stepsLeft--
       ctx.totalSteps++
-      const k = stateKey(addr, m, x)
       if (seen.has(k)) break
       seen.add(k)
+      touched.add(k)
+      ctx.charged.add(k)
       const d = decode(ctx.rom, addr, m, x)
       if (!d) break
       const { op, len, bytes } = d
@@ -385,6 +406,16 @@ function probeReturns(
         // on them exactly as this one does.
         const r = probeReturns(ctx, callTarget(op, addr, bytes), m, x, depth + 1)
         provisional ||= r.provisional
+        for (const s of r.states) {
+          touched.add(s)
+          ctx.charged.add(s)
+        }
+        // A remembered callee can carry the total past the budget without
+        // a step of its own; refuse as the other call order would.
+        if (ctx.charged.size > ctx.budget) {
+          refusal ??= 'budget'
+          break outer
+        }
         if (r.verdict !== 'returns') {
           if (r.verdict !== 'noReturn') refusal ??= r.verdict
           break
@@ -411,8 +442,8 @@ function probeReturns(
   // A budget verdict says the shared counter ran dry, not that this callee
   // is undecidable: a fresh probe with steps to spare could decide it.
   if (verdict === 'budget') provisional = true
-  if (!provisional) ctx.memo.set(key, verdict)
-  return { verdict, provisional }
+  if (!provisional) ctx.memo.set(key, { verdict, states: touched })
+  return { verdict, provisional, states: touched }
 }
 
 /** The stop a refused or negative verdict becomes. */
@@ -439,11 +470,12 @@ export function walkHandler(rom: RomFile, entry: number, opts: WalkOptions): Wal
   const stops = new Set<WalkStop>()
   const probeCtx: ProbeCtx = {
     rom,
-    memo: new Map<number, ProbeVerdict>(),
+    memo: new Map<number, { verdict: ProbeVerdict; states: ReadonlySet<number> }>(),
     onStack: new Set<number>(),
     budget: opts.probeBudget ?? DEFAULT_PROBE_BUDGET,
     maxDepth: opts.probeDepth ?? DEFAULT_PROBE_DEPTH,
     stepsLeft: 0,
+    charged: new Set<number>(),
     totalSteps: 0,
   }
   // Keyed on address AND flag state: the same bytes decoded under a
@@ -453,8 +485,14 @@ export function walkHandler(rom: RomFile, entry: number, opts: WalkOptions): Wal
   // or the answer would depend on which call came first (#1439).
   const visited = new Map<number, number>()
   // A re-walk at a shallower depth meets sites already reported once.
+  // Keyed on flag state too: the same address under another M/X can hold a
+  // different accumulator reading, and that site must still be reported.
   const branchSeen = new Set<number>()
   const storeSeen = new Set<number>()
+  // JSR/JSL states whose descent was cut at the depth limit. A shallower
+  // re-walk that descends there withdraws the entry, so `stops` does not
+  // depend on which arrival came first.
+  const cutSites = new Set<number>()
   const pending: Array<[number, boolean, boolean, number]> = []
   let decoded = 0
 
@@ -498,8 +536,10 @@ export function walkHandler(rom: RomFile, entry: number, opts: WalkOptions): Wal
         if (label !== undefined) {
           if (!reached.has(label)) reached.set(label, { at: addr, accumulator: acc })
         } else {
-          if (depth < callDepth) path(target, m, x, depth + 1)
-          else stops.add('callDepth')
+          if (depth < callDepth) {
+            cutSites.delete(key)
+            path(target, m, x, depth + 1)
+          } else cutSites.add(key)
           // Asked after the descent, so a callee that never comes back
           // still contributes whatever it reached before control left.
           const { verdict } = probeReturns(probeCtx, target, m, x, 0)
@@ -518,8 +558,8 @@ export function walkHandler(rom: RomFile, entry: number, opts: WalkOptions): Wal
 
       if (CONDITIONAL_BRANCHES.includes(op)) {
         const taken = bank | ((addr + 2 + signed8(bytes[1])) & 0xffff)
-        if (!branchSeen.has(addr)) {
-          branchSeen.add(addr)
+        if (!branchSeen.has(key)) {
+          branchSeen.add(key)
           branches.push({ at: addr, notTakenAt: addr + 2, takenAt: taken, accumulator: acc })
         }
         // A cheap early-out only: `path` re-checks `blocked` on entry, so
@@ -548,9 +588,9 @@ export function walkHandler(rom: RomFile, entry: number, opts: WalkOptions): Wal
           target < 0x0400 &&
           (target & 3) === 2 &&
           acc.kind !== 'unknown' &&
-          !storeSeen.has(addr)
+          !storeSeen.has(key)
         ) {
-          storeSeen.add(addr)
+          storeSeen.add(key)
           tileStores.push({ at: addr, target, source: acc })
         }
       }
@@ -603,6 +643,8 @@ export function walkHandler(rom: RomFile, entry: number, opts: WalkOptions): Wal
     const [a, m, x, d] = pending[head]
     path(a, m, x, d)
   }
+
+  if (cutSites.size > 0) stops.add('callDepth')
 
   return {
     reached,

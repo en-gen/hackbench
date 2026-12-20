@@ -75,13 +75,35 @@ describe('the return probe shares one step budget (#1438)', () => {
 describe('the accumulator after AND #imm (#1439)', () => {
   const callAt = (rom: RomFile) => walkHandler(rom, AT, { watch }).reached.get('wanted')!
 
-  it('holds the masked value, not the one loaded', () => {
+  it.each([
+    [0x05, 0x03, 0x01],
+    [0xff, 0x0f, 0x0f],
+    [0xf0, 0x3c, 0x30],
+    [0x80, 0x7f, 0x00],
+    [0xaa, 0x55, 0x00],
+    [0x5a, 0xff, 0x5a],
+  ])('LDA #%i : AND #%i holds the masked value %i, not the one loaded', (value, mask, want) => {
     const rom = blankRom()
-    //  LDA #$05 : AND #$03 : JSR wanted
-    rom.writeAt(AT, [0xa9, 0x05, 0x29, 0x03, ...jsr(TARGET), ...RTS])
-    const acc = callAt(rom).accumulator
-    expect(acc).not.toEqual({ kind: 'immediate', value: 5 })
-    expect(acc).toEqual({ kind: 'immediate', value: 1 })
+    rom.writeAt(AT, [0xa9, value, 0x29, mask, ...jsr(TARGET), ...RTS])
+    expect(callAt(rom).accumulator).toEqual({ kind: 'immediate', value: want })
+  })
+
+  it.each([0x0001, 0x00ff, 0x8000, 0xffff])(
+    'a 16-bit AND #%i is never evaluated as an 8-bit one',
+    mask => {
+      const rom = blankRom()
+      //  REP #$20 : AND #imm16 : JSR wanted
+      rom.writeAt(AT, [0xc2, 0x20, 0x29, mask & 0xff, mask >> 8, ...jsr(TARGET), ...RTS])
+      expect(callAt(rom).accumulator).toEqual({ kind: 'unknown' })
+    },
+  )
+
+  it('REP #$20 : LDA table,Y : AND #imm16 is unknown, not a low-byte bit test', () => {
+    const rom = blankRom()
+    rom.writeAt(AT, [0xc2, 0x20, 0xb9, 0x34, 0x12, 0x29, 0x01, 0x00, 0xd0, 0x00, ...RTS])
+    const { branches } = walkHandler(rom, AT, { watch })
+    expect(branches).toHaveLength(1)
+    expect(branches[0].accumulator).toEqual({ kind: 'unknown' })
   })
 
   it('is unknown after an AND it cannot evaluate', () => {
@@ -123,10 +145,109 @@ describe('call order does not change what the walk reaches (#1439)', () => {
     expect(reached(cart('viaFirst'))).toEqual(['wanted'])
   })
 
+  // The whole result is order independent, `stops` included: a callDepth
+  // stop at a site that a shallower arrival later descends into is withdrawn.
+  // Only instructionsDecoded and probeSteps (work counters) may differ.
+  it('gives the same reached, branches, stores and stops whichever call comes first', () => {
+    const whole = (o: 'viaFirst' | 'directFirst') => {
+      const r = walkHandler(cart(o), AT, { watch, callDepth: 2 })
+      return {
+        reached: [...r.reached],
+        branches: r.branches,
+        tileStores: r.tileStores,
+        stops: [...r.stops].sort(),
+      }
+    }
+    expect(whole('viaFirst')).toEqual(whole('directFirst'))
+  })
+
   it('reports a branch once, however many depths reached it', () => {
     const rom = cart('viaFirst')
     rom.writeAt(R, [0xd0, 0x00, ...jsr(S), ...RTS])
     const { branches } = walkHandler(rom, AT, { watch, callDepth: 2 })
     expect(branches.filter(b => b.at === R)).toHaveLength(1)
+  })
+})
+
+describe('probe verdicts do not depend on call order (#1438 review)', () => {
+  const A = 0x03a000
+  const B = 0x03a100
+  const C = 0x03a200
+  const nops = (n: number) => Array<number>(n).fill(0xea)
+
+  /** B and C are 60 NOPs then RTS. A calls both, so A alone costs more than
+   *  the budget of 100 while either one alone fits. */
+  function cart(handler: number[]): RomFile {
+    const rom = blankRom()
+    rom.writeAt(AT, handler)
+    rom.writeAt(A, [...jsr(B), ...jsr(C), ...RTS])
+    rom.writeAt(B, [...nops(60), ...RTS])
+    rom.writeAt(C, [...nops(60), ...RTS])
+    rom.writeAt(TARGET, RTS)
+    return rom
+  }
+  const opts = { watch, probeBudget: 100, callDepth: 0 }
+
+  it('a memoised callee still costs its steps, so the order of calls changes nothing', () => {
+    const bFirst = walkHandler(cart([...jsr(B), ...jsr(A), ...jsr(TARGET), ...RTS]), AT, opts)
+    const aFirst = walkHandler(cart([...jsr(A), ...jsr(B), ...jsr(TARGET), ...RTS]), AT, opts)
+    expect([...bFirst.reached.keys()]).toEqual([...aFirst.reached.keys()])
+    expect([...bFirst.stops].sort()).toEqual([...aFirst.stops].sort())
+    // A needs 120+ steps under a budget of 100: refused either way.
+    expect(bFirst.stops.has('probeBudget')).toBe(true)
+    expect(bFirst.reached.has('wanted')).toBe(false)
+  })
+
+  it('a budget refusal is not remembered: a later probe of the callee starts fresh', () => {
+    //  BNE +4 : JSR A : RTS | JSR C : JSR wanted : RTS
+    const rom = cart([0xd0, 0x04, ...jsr(A), ...RTS, ...jsr(C), ...jsr(TARGET), ...RTS])
+    const r = walkHandler(rom, AT, opts)
+    expect(r.stops.has('probeBudget')).toBe(true)
+    expect(r.reached.has('wanted')).toBe(true)
+  })
+})
+
+describe('a site is reported once per flag state, not once per address (#1439 review)', () => {
+  const SHARED = 0x03a000
+  const BR = SHARED + 2 + 3 + 2
+
+  it('keeps the 8-bit side bit test when the 16-bit side reaches the branch first', () => {
+    const rom = blankRom()
+    // AT: BNE +5 : REP #$20 : JMP BR | SEP #$20 : JMP SHARED
+    rom.writeAt(AT, [
+      0xd0,
+      0x05,
+      0xc2,
+      0x20,
+      0x4c,
+      BR & 0xff,
+      (BR >> 8) & 0xff,
+      0xe2,
+      0x20,
+      0x4c,
+      SHARED & 0xff,
+      (SHARED >> 8) & 0xff,
+    ])
+    // SHARED: LDY $9E,X : LDA $1234,Y : AND #$01 : BR: BNE +2 : NOP : NOP : RTS
+    rom.writeAt(SHARED, [0xb4, 0x9e, 0xb9, 0x34, 0x12, 0x29, 0x01, 0xd0, 0x02, 0xea, 0xea, ...RTS])
+    const { branches } = walkHandler(rom, AT, { watch })
+    const at = branches.filter(b => b.at === BR).map(b => b.accumulator.kind)
+    expect(at).toContain('tableBitTest')
+  })
+})
+
+describe('a store is reported once however many depths reach it (#1439 review)', () => {
+  it('does not duplicate a tile store on a shallower re-walk', () => {
+    const A = 0x03a000
+    const R = 0x03a100
+    const S = 0x03a200
+    const rom = blankRom()
+    rom.writeAt(AT, [...jsr(A), ...jsr(R), ...RTS])
+    rom.writeAt(A, [...jsr(R), ...RTS])
+    //  R: LDA #$05 : STA $0202 : JSR S : RTS
+    rom.writeAt(R, [0xa9, 0x05, 0x8d, 0x02, 0x02, ...jsr(S), ...RTS])
+    rom.writeAt(S, RTS)
+    const { tileStores } = walkHandler(rom, AT, { watch, callDepth: 2 })
+    expect(tileStores).toHaveLength(1)
   })
 })

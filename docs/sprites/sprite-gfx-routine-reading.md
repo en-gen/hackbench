@@ -98,13 +98,12 @@ and both were measured by lowering them until a verdict on vanilla moved:
 
 | Ceiling | Value | Lowest value that still changes nothing |
 |---|---|---|
-| `DEFAULT_PROBE_BUDGET` | 1500 | 159 |
+| `DEFAULT_PROBE_BUDGET` | 1500 | not re-bisected; peak use 869 (see below) |
 | `DEFAULT_PROBE_DEPTH` | 64 | 5 |
 
-Since #1438 the budget is ONE counter for a whole top-level probe, nested calls included, where it used to be refilled for every nested call and a chain of branching calls cost twice as much per level. The 159 above was measured under the old per-call counter and not re-measured; the corpus tests pass at 1500 under the shared one. The next paragraph describes the old per-call count.
+Since #1438 the budget is ONE counter for a whole top-level probe, nested calls included, where it used to be refilled for every nested call and a chain of branching calls cost twice as much per level. The budget bounds two things: real steps, and the distinct `(address, M, X)` states a probe touches with every remembered callee counted in full, so a probe costs the same whichever callee was decided first. The old per-call lowest value (159) is superseded. Measured peak over any one top-level probe: 869 distinct states and 409 real steps (the six carts, their tilemap ids through `walkHandler`, one run, one machine), so 1500 leaves about 1.7x headroom over the worst one.
 
-The budget counts distinct `(address, M, X)` states across every branch
-side, not straight-line length, so a branchy non-returning dispatcher
+Before #1438 the budget counted distinct `(address, M, X)` states per call, not straight-line length, so a branchy non-returning dispatcher
 reaches it well short of 1500 real instructions. Before, exhausting it read
 as "returns", and the walk then decoded whatever followed the call as code:
 measured on a synthetic ROM, 1499 NOPs in front of a dead end gave "does
@@ -403,7 +402,7 @@ and left 4:
 
 Three confirmation mutants were then run to check the new tests were not
 passing for the wrong reason: `DEFAULT_PROBE_BUDGET` 1500 to 158 (killed;
-the corpus needs 159), and the floor losing $2B instead of $1F (killed).
+the corpus needs 159 under the old per-call counter; 869 distinct states under the shared one), and the floor losing $2B instead of $1F (killed).
 Nothing here says the suite has no other holes. It says these 29 are
 covered.
 
