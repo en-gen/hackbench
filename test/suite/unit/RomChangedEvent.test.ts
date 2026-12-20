@@ -12,7 +12,7 @@ import * as os from 'os'
 import { RomRegistry } from '../../../src/project/RomRegistry'
 import { createProject, romIdentity } from '../../../src/project/Project'
 import { WorkingRomRegistry } from '../../../src/project/WorkingRomRegistry'
-import { appendLayer } from '../../../src/project/OpsStore'
+import { appendLayer } from '../support/opsFixtures'
 import { loromToOffset } from '../../../src/rom/addressing'
 import { RomChangedNotifier } from '../../../theia/extension/src/node/rom-changed-notifier'
 

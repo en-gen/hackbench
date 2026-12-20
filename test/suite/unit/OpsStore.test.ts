@@ -7,9 +7,9 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import * as fs from 'fs'
 import * as path from 'path'
 import * as os from 'os'
+import { spawnSync } from 'child_process'
+import { randomUUID } from 'crypto'
 import {
-  appendLayer,
-  clearRedo,
   dropRedoDuplicates,
   moveLayerToRedo,
   moveRedoToLayers,
@@ -20,14 +20,12 @@ import {
   commitLayer,
   loadLayers,
   loadRedoLayers,
-  popLayer,
-  popRedoLayer,
-  pushRedoLayer,
   opsStamp,
   OPS_DIR,
   REDO_DIR,
 } from '../../../src/project/OpsStore'
 import { Layer } from '../../../src/project/WorkingRom'
+import { appendLayer, pushRedoLayer } from '../support/opsFixtures'
 
 let tmp: string
 
@@ -43,6 +41,8 @@ const layer = (id: string): Layer => ({
   label: `set Mario's red (${id})`,
   ops: [{ address: '$00B2CE', old: '$391F', new: '$03E0' }],
 })
+
+const layerText = (id: string): string => JSON.stringify(layer(id))
 
 describe('OpsStore', () => {
   it('a project with no ops/ directory yet loads as an empty stack', () => {
@@ -61,27 +61,6 @@ describe('OpsStore', () => {
     appendLayer(tmp, layer('L2'))
     appendLayer(tmp, layer('L3'))
     expect(loadLayers(tmp).map(l => l.id)).toEqual(['L1', 'L2', 'L3'])
-  })
-
-  it('pop removes only the most recently appended layer', () => {
-    appendLayer(tmp, layer('L1'))
-    appendLayer(tmp, layer('L2'))
-    popLayer(tmp, 'L2')
-    expect(loadLayers(tmp).map(l => l.id)).toEqual(['L1'])
-  })
-
-  // The caller names the layer it just took off in memory. A top file that is
-  // not that layer (a `git pull` landed one on top) belongs to someone else.
-  it('pop refuses, and deletes nothing, when the top file is not the named layer', () => {
-    appendLayer(tmp, layer('L1'))
-    appendLayer(tmp, layer('PULLED'))
-    expect(() => popLayer(tmp, 'L1')).toThrow(/PULLED/)
-    expect(loadLayers(tmp).map(l => l.id)).toEqual(['L1', 'PULLED'])
-  })
-
-  it('popping an empty stack refuses: the named layer is not on disk', () => {
-    expect(() => popLayer(tmp, 'L1')).toThrow()
-    expect(loadLayers(tmp)).toEqual([])
   })
 
   it('each layer file is one op per line and carries "old" (nothing is gitignored)', () => {
@@ -136,33 +115,6 @@ describe('OpsStore redo area', () => {
     pushRedoLayer(tmp, layer('L2'))
     pushRedoLayer(tmp, layer('L1'))
     expect(loadRedoLayers(tmp).map(l => l.id)).toEqual(['L3', 'L2', 'L1'])
-  })
-
-  it('popRedoLayer removes only the most recently undone layer', () => {
-    pushRedoLayer(tmp, layer('L2'))
-    pushRedoLayer(tmp, layer('L1'))
-    popRedoLayer(tmp, 'L1')
-    expect(loadRedoLayers(tmp).map(l => l.id)).toEqual(['L2'])
-  })
-
-  it('popRedoLayer refuses, and deletes nothing, when the top file is not the named layer', () => {
-    pushRedoLayer(tmp, layer('L1'))
-    pushRedoLayer(tmp, layer('PULLED'))
-    expect(() => popRedoLayer(tmp, 'L1')).toThrow(/PULLED/)
-    expect(loadRedoLayers(tmp).map(l => l.id)).toEqual(['L1', 'PULLED'])
-  })
-
-  it('popping an empty redo stack refuses: the named layer is not on disk', () => {
-    expect(() => popRedoLayer(tmp, 'L1')).toThrow()
-    expect(loadRedoLayers(tmp)).toEqual([])
-  })
-
-  it('clearRedo empties the redo area, and is safe when there is none', () => {
-    expect(() => clearRedo(tmp)).not.toThrow()
-    pushRedoLayer(tmp, layer('L1'))
-    pushRedoLayer(tmp, layer('L2'))
-    clearRedo(tmp)
-    expect(loadRedoLayers(tmp)).toEqual([])
   })
 
   /**
@@ -271,16 +223,49 @@ describe('OpsStore redo area', () => {
     expect(loadRedoLayers(tmp)).toEqual([])
   })
 
+  // Moved here from the popLayer and popRedoLayer tests: the top file must be the named layer.
+  it('a move refuses, changing nothing, when a pulled layer is on top of either area', () => {
+    appendLayer(tmp, layer('A'))
+    appendLayer(tmp, layer('PULLED'))
+    expect(() => moveLayerToRedo(tmp, 'A')).toThrow(/PULLED/)
+    expect(loadLayers(tmp).map(l => l.id)).toEqual(['A', 'PULLED'])
+    moveLayerToRedo(tmp, 'PULLED')
+    pushRedoLayer(tmp, layer('R2'))
+    put(path.join(tmp, OPS_DIR, REDO_DIR), '0009.json', 'PULLED2')
+    expect(() => moveRedoToLayers(tmp, 'R2')).toThrow(/PULLED2/)
+    expect(loadRedoLayers(tmp).map(l => l.id)).toEqual(['PULLED', 'R2', 'PULLED2'])
+  })
+
   it('setRedoAside hides the whole redo history at once and restoreRedoAside brings it back', () => {
     pushRedoLayer(tmp, layer('L1'))
     pushRedoLayer(tmp, layer('L2'))
-    const staged = stageLayer(tmp, layer('E'))
-    const aside = setRedoAside(tmp, staged) as string
+    const aside = setRedoAside(tmp, 'E') as string
+    expect(path.basename(aside)).toMatch(/^redo\.gone\.E-\d+-[0-9a-z]{7,}$/)
     expect(loadRedoLayers(tmp)).toEqual([])
     expect(opsStamp(tmp).key).not.toContain('redo.gone')
     restoreRedoAside(tmp, aside)
     expect(loadRedoLayers(tmp).map(l => l.id)).toEqual(['L1', 'L2'])
-    expect(setRedoAside(path.join(tmp, 'nothing'), staged)).toBeUndefined()
+    expect(setRedoAside(path.join(tmp, 'nothing'), 'E')).toBeUndefined()
+  })
+
+  // Windows refuses a rename onto an existing directory, even an empty one.
+  it('restoreRedoAside replaces an empty ops/redo/ and never a populated one', () => {
+    pushRedoLayer(tmp, layer('L1'))
+    const aside = setRedoAside(tmp, 'E') as string
+    fs.mkdirSync(path.join(tmp, OPS_DIR, REDO_DIR))
+    restoreRedoAside(tmp, aside)
+    expect(loadRedoLayers(tmp).map(l => l.id)).toEqual(['L1'])
+    const second = setRedoAside(tmp, 'F') as string
+    pushRedoLayer(tmp, layer('NEWER'))
+    expect(() => restoreRedoAside(tmp, second)).toThrow()
+    expect(loadRedoLayers(tmp).map(l => l.id)).toEqual(['NEWER'])
+  })
+
+  it('setRedoAside refuses an id that cannot be part of a folder name, touching nothing', () => {
+    pushRedoLayer(tmp, layer('L1'))
+    for (const id of ['a/b', 'a\\b', '', 'a b', '..\\x'])
+      expect(() => setRedoAside(tmp, id)).toThrow(/cannot name an aside/)
+    expect(loadRedoLayers(tmp).map(l => l.id)).toEqual(['L1'])
   })
 
   // F6: nothing to set aside, so nothing is renamed.
@@ -288,82 +273,306 @@ describe('OpsStore redo area', () => {
     const redo = path.join(tmp, OPS_DIR, REDO_DIR)
     fs.mkdirSync(redo, { recursive: true })
     fs.writeFileSync(path.join(redo, 'notes.txt'), 'hand note')
-    const staged = stageLayer(tmp, layer('E'))
-    expect(setRedoAside(tmp, staged)).toBeUndefined()
+    expect(setRedoAside(tmp, 'E')).toBeUndefined()
     expect(fs.existsSync(path.join(redo, 'notes.txt'))).toBe(true)
     expect(fs.readdirSync(path.join(tmp, OPS_DIR)).filter(f => f.startsWith('redo.gone'))).toEqual(
       [],
     )
   })
 
-  // F1: the aside is the only copy of the redo history until its edit commits.
+  // RULE v2: open never restores and never deletes history it cannot prove is garbage.
   describe('sweepRedoAsides', () => {
-    const asides = (): string[] =>
-      fs.readdirSync(path.join(tmp, OPS_DIR)).filter(f => f.startsWith('redo.gone'))
+    const ops = (): string => path.join(tmp, OPS_DIR)
+    const names = (prefix: string): string[] =>
+      fs.existsSync(ops()) ? fs.readdirSync(ops()).filter(f => f.startsWith(prefix)) : []
+    const asides = (): string[] => names('redo.gone')
+    const dead = (): string[] => names('redo.dead')
+    const tmps = (): string[] => names('').filter(f => f.endsWith('.tmp'))
+    /** A pid that is certainly gone: a child that already exited. */
+    const deadPid = (): number => spawnSync(process.execPath, ['-e', '']).pid as number
+    /** A pid that is certainly alive and not ours: this test run's parent. */
+    const foreignPid = process.ppid
+    const ids = (ls: Layer[]): string[] => ls.map(l => l.id)
 
-    it('puts the redo history back when its edit never committed (crash after the aside)', () => {
-      pushRedoLayer(tmp, layer('L1'))
-      pushRedoLayer(tmp, layer('L2'))
-      const staged = stageLayer(tmp, layer('E'))
-      setRedoAside(tmp, staged) // crash here: no commit, no restore
-      expect(loadRedoLayers(tmp)).toEqual([])
+    /** Stack [A, B, C], redo [R1, R2]; then an edit E sets the redo aside and dies before its commit. */
+    function crashedAfterAside(editId = 'E'): {
+      aside: string
+      staged: ReturnType<typeof stageLayer>
+    } {
+      for (const id of ['A', 'B', 'C']) appendLayer(tmp, layer(id))
+      pushRedoLayer(tmp, layer('R1'))
+      pushRedoLayer(tmp, layer('R2'))
+      const staged = stageLayer(tmp, layer(editId))
+      return { aside: setRedoAside(tmp, editId) as string, staged }
+    }
+    /** What the aside held, so a test can prove it was not touched. */
+    const heldIds = (aside: string): string[] =>
+      fs.readdirSync(aside).map(f => JSON.parse(fs.readFileSync(path.join(aside, f), 'utf8')).id)
 
+    // Each state of ops/redo/ after the crash: the aside is kept in all of them.
+    const states: Array<[string, () => void]> = [
+      ['absent', () => undefined],
+      ['empty', () => fs.mkdirSync(path.join(ops(), REDO_DIR))],
+      ['populated by a later undo', () => pushRedoLayer(tmp, layer('NEWER'))],
+      [
+        'holding only non-json files',
+        () => {
+          fs.mkdirSync(path.join(ops(), REDO_DIR))
+          fs.writeFileSync(path.join(ops(), REDO_DIR, 'notes.txt'), 'mine')
+        },
+      ],
+    ]
+    for (const [state, arrange] of states) {
+      it(`keeps an unproven aside, hides it from load and opsStamp, with ops/redo ${state}`, () => {
+        const { aside } = crashedAfterAside()
+        arrange()
+        const redoBefore = fs.existsSync(path.join(ops(), REDO_DIR))
+          ? loadRedoLayers(tmp).map(l => l.id)
+          : []
+
+        sweepRedoAsides(tmp)
+
+        expect(asides()).toEqual([path.basename(aside)])
+        expect(heldIds(aside)).toEqual(['R1', 'R2'])
+        expect(ids(loadLayers(tmp))).toEqual(['A', 'B', 'C'])
+        expect(fs.existsSync(path.join(ops(), REDO_DIR)) ? ids(loadRedoLayers(tmp)) : []).toEqual(
+          redoBefore,
+        )
+        expect(opsStamp(tmp).key).not.toContain('redo.gone')
+        expect(tmps()).toEqual([]) // our own abandoned temp is not a layer and goes
+        expect(dead()).toEqual([])
+      })
+    }
+
+    it('keeps two unproven asides', () => {
+      const { aside: first } = crashedAfterAside('E')
+      pushRedoLayer(tmp, layer('R3'))
+      const second = setRedoAside(tmp, 'F') as string
       sweepRedoAsides(tmp)
-
-      expect(loadRedoLayers(tmp).map(l => l.id)).toEqual(['L1', 'L2'])
-      expect(loadLayers(tmp)).toEqual([])
-      expect(asides()).toEqual([])
-      // The abandoned temp is not a layer and goes too (F5).
-      expect(fs.readdirSync(path.join(tmp, OPS_DIR)).filter(f => f.endsWith('.tmp'))).toEqual([])
+      expect(asides().sort()).toEqual([path.basename(first), path.basename(second)].sort())
+      expect(heldIds(first)).toEqual(['R1', 'R2'])
+      expect(heldIds(second)).toEqual(['R3'])
     })
 
-    it('drops the aside once its edit committed (crash before the delete)', () => {
-      pushRedoLayer(tmp, layer('L1'))
-      const staged = stageLayer(tmp, layer('E'))
-      setRedoAside(tmp, staged)
+    it('drops an aside whose id is in ops/, via redo.dead, leaving stack and redo as they are', () => {
+      const { aside, staged } = crashedAfterAside()
       commitLayer(staged)
-
       sweepRedoAsides(tmp)
-
+      expect(asides()).toEqual([])
+      expect(dead()).toEqual([])
+      expect(fs.existsSync(aside)).toBe(false)
+      expect(ids(loadLayers(tmp))).toEqual(['A', 'B', 'C', 'E'])
       expect(loadRedoLayers(tmp)).toEqual([])
-      expect(loadLayers(tmp).map(l => l.id)).toEqual(['E'])
-      expect(asides()).toEqual([])
     })
 
-    it('drops the aside rather than replace a redo folder that exists again', () => {
-      pushRedoLayer(tmp, layer('OLD'))
-      const staged = stageLayer(tmp, layer('E'))
-      setRedoAside(tmp, staged)
-      pushRedoLayer(tmp, layer('NEWER')) // redo/ is back, with different content
-
+    it('drops an aside whose id is only in ops/redo/ (committed, then undone)', () => {
+      const { aside, staged } = crashedAfterAside()
+      commitLayer(staged)
+      moveLayerToRedo(tmp, 'E')
       sweepRedoAsides(tmp)
-
-      expect(loadRedoLayers(tmp).map(l => l.id)).toEqual(['NEWER'])
-      expect(asides()).toEqual([])
+      expect(fs.existsSync(aside)).toBe(false)
+      expect(ids(loadLayers(tmp))).toEqual(['A', 'B', 'C'])
+      expect(ids(loadRedoLayers(tmp))).toEqual(['E'])
     })
 
-    // F4: only the exact generated shape, and only directories.
-    it('leaves a file or folder that merely starts with redo.gone', () => {
-      const ops = path.join(tmp, OPS_DIR)
-      fs.mkdirSync(ops, { recursive: true })
-      fs.writeFileSync(path.join(ops, 'redo.gone-notes.txt'), 'mine')
-      fs.mkdirSync(path.join(ops, 'redo.gone-by-hand'))
-      fs.writeFileSync(path.join(ops, 'redo.gone.0001-1-abc'), 'a file, not a directory')
+    it('proves by the id in the file with high layer numbers (0003 and 10000), not the file name', () => {
+      put(ops(), '0003.json', 'X3')
+      put(ops(), '10000.json', 'X10000')
+      pushRedoLayer(tmp, layer('R1'))
+      pushRedoLayer(tmp, layer('R2'))
+      const a = setRedoAside(tmp, 'X10000') as string
+      pushRedoLayer(tmp, layer('R3'))
+      pushRedoLayer(tmp, layer('R4'))
+      const b = setRedoAside(tmp, 'X3') as string
+      pushRedoLayer(tmp, layer('R5'))
+      const c = setRedoAside(tmp, '10000') as string // a NAME that is a file name, not an id
       sweepRedoAsides(tmp)
-      expect(fs.readdirSync(ops).sort()).toEqual([
-        'redo.gone-by-hand',
+      expect(fs.existsSync(a)).toBe(false)
+      expect(fs.existsSync(b)).toBe(false)
+      expect(fs.existsSync(c)).toBe(true)
+    })
+
+    // M15 witness: the key is the real layer id, not a constant. Only E committed here.
+    it('drops only the aside whose own id committed', () => {
+      const { aside: forE, staged } = crashedAfterAside('E')
+      commitLayer(staged)
+      pushRedoLayer(tmp, layer('R9'))
+      const forF = setRedoAside(tmp, 'F') as string
+      sweepRedoAsides(tmp)
+      expect(fs.existsSync(forE)).toBe(false)
+      expect(fs.existsSync(forF)).toBe(true)
+    })
+
+    it('reads a UUID layer id (hyphens) back out of the aside name', () => {
+      const id = `edit-${randomUUID()}`
+      appendLayer(tmp, layer(id))
+      pushRedoLayer(tmp, layer('R1'))
+      const aside = setRedoAside(tmp, id) as string
+      pushRedoLayer(tmp, layer('R2'))
+      const other = setRedoAside(tmp, `edit-${randomUUID()}`) as string
+      sweepRedoAsides(tmp)
+      expect(fs.existsSync(aside)).toBe(false)
+      expect(fs.existsSync(other)).toBe(true)
+    })
+
+    it('finishes the delete of a half-deleted redo.dead folder, always', () => {
+      const d = path.join(ops(), `redo.dead.E-${process.pid}-0000abc`)
+      fs.mkdirSync(d, { recursive: true })
+      fs.writeFileSync(path.join(d, '0001.json'), layerText('R2'))
+      const foreign = path.join(ops(), `redo.dead.F-${foreignPid}-0000abc`)
+      fs.mkdirSync(foreign)
+      sweepRedoAsides(tmp)
+      expect(dead()).toEqual([])
+    })
+
+    it('skips an aside and a temp whose pid is a live other process', () => {
+      const { aside, staged } = crashedAfterAside()
+      commitLayer(staged) // proven
+      const foreignAside = path.join(ops(), `redo.gone.E-${foreignPid}-0000abc`)
+      fs.renameSync(aside, foreignAside)
+      const foreignTmp = path.join(ops(), `0007.json.${foreignPid}.tmp`)
+      fs.writeFileSync(foreignTmp, 'half')
+      sweepRedoAsides(tmp)
+      expect(fs.existsSync(foreignAside)).toBe(true)
+      expect(fs.existsSync(foreignTmp)).toBe(true)
+    })
+
+    it('deletes a temp of a dead pid or of ours, and a proven aside of a dead pid', () => {
+      const { aside, staged } = crashedAfterAside()
+      commitLayer(staged)
+      const pid = deadPid()
+      const deadAside = path.join(ops(), `redo.gone.E-${pid}-0000abc`)
+      fs.renameSync(aside, deadAside)
+      fs.writeFileSync(path.join(ops(), `0007.json.${pid}.tmp`), 'half')
+      fs.writeFileSync(path.join(ops(), `0008.json.${process.pid}.tmp`), 'half')
+      sweepRedoAsides(tmp)
+      expect(tmps()).toEqual([])
+      expect(fs.existsSync(deadAside)).toBe(false)
+    })
+
+    // Proof scope: a temp is not a committed layer, whatever it holds.
+    it('keeps the aside when only a temp (no final file) holds the edit id', () => {
+      const { aside, staged } = crashedAfterAside()
+      expect(fs.existsSync(staged.tmp)).toBe(true)
+      sweepRedoAsides(tmp)
+      expect(fs.existsSync(staged.tmp)).toBe(false) // ours: swept
+      expect(fs.existsSync(aside)).toBe(true)
+      // A live process's temp holding the id is left, and still proves nothing.
+      const other = path.join(ops(), `0003.json.${foreignPid}.tmp`)
+      fs.writeFileSync(other, layerText('E'))
+      sweepRedoAsides(tmp)
+      expect(fs.existsSync(other)).toBe(true)
+      expect(fs.existsSync(aside)).toBe(true)
+    })
+
+    it('never counts a file that is not an exact NNNN.json holding the id, or any file inside an aside', () => {
+      const { aside } = crashedAfterAside()
+      fs.writeFileSync(path.join(ops(), 'draft.json'), layerText('E'))
+      fs.writeFileSync(path.join(ops(), '0003.json.bak'), layerText('E'))
+      fs.writeFileSync(path.join(ops(), '0003.json.json'), layerText('E'))
+      fs.mkdirSync(path.join(ops(), 'sub'))
+      fs.writeFileSync(path.join(ops(), 'sub', '0000.json'), layerText('E'))
+      fs.writeFileSync(path.join(aside, '0000.json'), layerText('E')) // an aside holding its own id
+      sweepRedoAsides(tmp)
+      expect(fs.existsSync(aside)).toBe(true)
+    })
+
+    it('never counts malformed layer files, or the file name, as proof', () => {
+      const { aside } = crashedAfterAside()
+      // Not an id from JSON: broken JSON, no id, id of another type, a non-object.
+      fs.writeFileSync(path.join(ops(), '0003.json'), '{"id": "E", "label":')
+      fs.writeFileSync(path.join(ops(), '0004.json'), '{"label": "E"}')
+      fs.writeFileSync(path.join(ops(), '0005.json'), '{"id": 3, "label": "E", "ops": []}')
+      fs.writeFileSync(path.join(ops(), '0006.json'), '["E"]')
+      fs.mkdirSync(path.join(ops(), REDO_DIR), { recursive: true })
+      fs.writeFileSync(path.join(ops(), REDO_DIR, '0000.json'), 'not json')
+      const e = setRedoAside(tmp, 'G') as string
+      sweepRedoAsides(tmp)
+      expect(fs.existsSync(e)).toBe(true)
+      expect(fs.existsSync(aside)).toBe(true)
+    })
+
+    it('keeps an aside in the older NNNN shape and one with the removed clear key, even with a layer of that name', () => {
+      put(ops(), '0003.json', '0003')
+      put(ops(), '0004.json', 'clear')
+      const old = path.join(ops(), `redo.gone.0003-${process.pid}-0000abc`)
+      const clear = path.join(ops(), `redo.gone.clear-${process.pid}-0000abc`)
+      for (const d of [old, clear]) {
+        fs.mkdirSync(d)
+        put(d, '0000.json', 'R1')
+      }
+      sweepRedoAsides(tmp)
+      expect(asides().sort()).toEqual([path.basename(clear), path.basename(old)].sort())
+    })
+
+    it('never touches a folder or file a user may have named, or a redo that is a file', () => {
+      fs.mkdirSync(ops(), { recursive: true })
+      put(ops(), '0000.json', 'E')
+      const kept = [
         'redo.gone-notes.txt',
-        'redo.gone.0001-1-abc',
-      ])
+        'redo.gone-notes',
+        'redo.gone.x-mine',
+        'redo.gone.E-mine',
+        'redo.gone.E-1-mine',
+        'redo.dead-notes',
+        'redo.dead.x-mine',
+        'redo.dead.E-1-mine',
+      ]
+      for (const n of kept) {
+        if (n.endsWith('.txt')) fs.writeFileSync(path.join(ops(), n), 'mine')
+        else {
+          fs.mkdirSync(path.join(ops(), n))
+          put(path.join(ops(), n), '0000.json', 'R1')
+        }
+      }
+      fs.writeFileSync(
+        path.join(ops(), `redo.gone.E-${process.pid}-0000abc`),
+        'a file, not a directory',
+      )
+      fs.writeFileSync(path.join(ops(), `redo.dead.E-${process.pid}-0000abc`), 'a file too')
+      sweepRedoAsides(tmp)
+      expect(fs.readdirSync(ops()).sort()).toEqual(
+        [
+          '0000.json',
+          ...kept,
+          `redo.gone.E-${process.pid}-0000abc`,
+          `redo.dead.E-${process.pid}-0000abc`,
+        ].sort(),
+      )
+      expect(fs.existsSync(path.join(ops(), 'redo.gone.x-mine', '0000.json'))).toBe(true)
+    })
+
+    it('does not throw, and touches nothing, when ops/redo is a file', () => {
+      appendLayer(tmp, layer('A'))
+      fs.writeFileSync(path.join(ops(), REDO_DIR), 'a file')
+      const aside = path.join(ops(), `redo.gone.A-${process.pid}-0000abc`)
+      fs.mkdirSync(aside)
+      put(aside, '0000.json', 'R1')
+      expect(() => sweepRedoAsides(tmp)).not.toThrow()
+      expect(fs.readFileSync(path.join(ops(), REDO_DIR), 'utf8')).toBe('a file')
+      expect(fs.existsSync(aside)).toBe(false) // A is committed in ops/, so proven
     })
 
     it('removes only a temp of the exact generated shape', () => {
-      const ops = path.join(tmp, OPS_DIR)
-      fs.mkdirSync(ops, { recursive: true })
+      fs.mkdirSync(ops(), { recursive: true })
       for (const n of ['0003.json.4242.tmp', 'draft.json.4242.tmp', '0003.json.tmp', 'x.tmp'])
-        fs.writeFileSync(path.join(ops, n), 'x')
+        fs.writeFileSync(path.join(ops(), n), 'x')
+      // 4242 may be live on this machine; only a dead or our pid is swept, so use ours.
+      fs.writeFileSync(path.join(ops(), `0004.json.${process.pid}.tmp`), 'x')
       sweepRedoAsides(tmp)
-      expect(fs.readdirSync(ops).sort()).toEqual(['0003.json.tmp', 'draft.json.4242.tmp', 'x.tmp'])
+      expect(
+        fs
+          .readdirSync(ops())
+          .filter(f => !f.includes('4242'))
+          .sort(),
+      ).toEqual(['0003.json.tmp', 'x.tmp'])
+    })
+
+    it('does not restore on open, whichever way the folders stand', () => {
+      const { aside } = crashedAfterAside()
+      sweepRedoAsides(tmp)
+      expect(fs.existsSync(path.join(ops(), REDO_DIR))).toBe(false)
+      expect(fs.existsSync(aside)).toBe(true)
     })
   })
 

@@ -19,7 +19,8 @@ import { RomFile } from '../../../src/rom/RomFile'
 import { COPIER_HEADER_SIZE, loromFromOffset, loromToOffset } from '../../../src/rom/addressing'
 import { GfxCharEdit, GfxRefusal, foldGfxRun, readGfxBase } from '../../../src/rom/GfxLayer'
 import { GfxLayer, Layer, OpsLayer, WorkingRom } from '../../../src/project/WorkingRom'
-import { appendLayer, loadLayers } from '../../../src/project/OpsStore'
+import { loadLayers } from '../../../src/project/OpsStore'
+import { appendLayer } from '../support/opsFixtures'
 import { ARENA_AT, TABLE_BANK, applyWrites, buildCart } from '../support/syntheticGfxCart'
 
 /** 11 tiles at 3bpp: not a multiple of 16 or 32, so every file infers 3bpp. */

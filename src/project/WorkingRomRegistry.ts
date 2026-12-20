@@ -11,6 +11,7 @@
  * by each `*ServiceImpl` today.
  */
 import * as path from 'path'
+import { randomUUID } from 'crypto'
 import { openProject, Project, RomIdentity, romIdentity } from './Project'
 import { readRomBounded } from './BoundedRead'
 import { RomRegistry } from './RomRegistry'
@@ -444,7 +445,7 @@ export class WorkingRomRegistry {
     const { working } = r
 
     const layer: Layer = {
-      id: `edit-${Date.now().toString(36)}-${Math.floor(Math.random() * 0xffff).toString(36)}`,
+      id: `edit-${randomUUID()}`,
       label: `set ${addrHex(req.romAddr)} to ${req.newHex}`,
       scope: 'edit',
       ops: [{ address: addrHex(req.romAddr), old: req.oldHex, new: req.newHex, mask: req.mask }],
@@ -467,8 +468,8 @@ export class WorkingRomRegistry {
    * stack: stage, move `ops/redo/` aside (one rename), commit, then delete
    * the aside best effort. `append` ended the redo future in memory, so any
    * failure that leaves `ops/redo/` as it was puts `redo` back and the held
-   * copy stays live. Only if the aside cannot be put back has the disk lost
-   * the history, and the stamp drop reloads. The layer is popped back off
+   * copy stays live. If the aside cannot be put back it is kept, hidden (open
+   * never restores it), and the stamp drop reloads. The layer is popped back off
    * either way: an edit live in memory but never on disk would show as
    * committed, then be gone on reopen.
    */
@@ -487,7 +488,7 @@ export class WorkingRomRegistry {
       // touched; the aside rename comes before the commit so the layer never
       // sits on disk next to a redo future it ended.
       staged = stageLayer(dir, layer)
-      aside = setRedoAside(dir, staged)
+      aside = setRedoAside(dir, layer.id)
       commitLayer(staged)
       if (aside) dropRedoAside(aside)
       return null
@@ -533,7 +534,7 @@ export class WorkingRomRegistry {
     }
     const n = chars.length
     const layer: Layer = {
-      id: `gfx-${Date.now().toString(36)}-${Math.floor(Math.random() * 0xffff).toString(36)}`,
+      id: `gfx-${randomUUID()}`,
       label: `paint ${n} ${n === 1 ? 'character' : 'characters'}`,
       kind: 'gfx',
       // Copied: the stack must not alias objects the caller may reuse.
@@ -640,7 +641,7 @@ export class WorkingRomRegistry {
  * only after the applied area has loaded, so a damaged applied layer makes the
  * open fail with every redo copy intact. Leftovers of an interrupted edit
  * (an aside folder, a staged temp) are settled first (sweepRedoAsides), which
- * can put the redo history back. All of it touches the disk only when
+ * deletes only what disk proves committed and never restores. All of it touches the disk only when
  * something is stray, and only on a read that is already re-reading.
  */
 function persistedOps(directory: string): { applied: Layer[]; redo: Layer[] } {

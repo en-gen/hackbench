@@ -108,17 +108,32 @@ lives under one directory, and the applied-stack reader is unaffected because
 it filters to `.json` and a directory is not one.
 
 A new edit stages its layer as a flushed `NNNN.json.<pid>.tmp`, renames
-`ops/redo/` aside to `ops/redo.gone.NNNN-<pid>-<time>` (NNNN is the staged
-layer; skipped when `redo/` holds no layer files), renames the temp file to
-`NNNN.json` (retrying the short Windows locks), then deletes the aside on a
-best-effort basis. A failure before the commit renames the aside back and
-removes the temp, so a refused edit leaves the layers and the redo history as
-they were. If the rename back fails too, the aside is the only copy of the
-redo history: the edit is still refused, and the next open puts it back. On
-open, an aside whose `NNNN.json` never committed, with `ops/redo/` absent, is
-renamed back; any other aside is deleted. Only the exact generated aside names
-(directories) and temp names are touched; a stray `.tmp` is never a layer (the
-reader keeps an exact `.json` suffix) and is removed on open.
+`ops/redo/` aside to `ops/redo.gone.<layerId>-<pid>-<time>` (`layerId` is the
+new layer's id, a UUID for new layers; skipped when `redo/` holds no layer
+files), renames the temp file to `NNNN.json` (retrying the short Windows
+locks), then drops the aside best effort: rename to `ops/redo.dead.<...>`
+first, then delete, so a delete that dies part-way never leaves something that
+looks like live history. A failure before the commit renames the aside back
+and removes the temp, so a refused edit leaves the layers and the redo history
+as they were. If the rename back fails too, the edit is still refused and the
+aside is kept.
+
+Opening a project never restores and never deletes history it cannot prove is
+garbage. An aside is deleted only when a layer file on disk proves its edit
+committed: a layer whose `id`, read from the file's JSON, equals the aside's
+`layerId`, found in an exact `NNNN.json` directly in `ops/` or `ops/redo/` (not
+a temp, not inside an aside, not a file name), checked at the moment of the
+delete. Every other aside is kept and ignored. After a crash between the aside
+and the commit, that redo history is therefore hidden, never deleted: it stays
+in its `redo.gone.*` folder, invisible to load and the stamp, and can be moved
+back by hand. A `redo.dead.*` folder is the leftover of a delete and is
+finished on open. An aside or staged temp whose pid is another live process is
+skipped (that process may be mid-edit); a temp of ours or of a dead pid is
+removed (a stray `.tmp` is never a layer: the reader keeps an exact `.json`
+suffix). Only the exact generated names (directories for asides) are touched;
+a folder like `redo.gone-notes` or `redo.gone.x-mine`, and `ops/redo` when it
+is a file, are never touched, and neither is an aside in the older
+`redo.gone.NNNN-<pid>-<time>` shape, which names no layer id to prove.
 
 Evidence scope: unit tests with injected failures (a mocked `fs` throwing at
 chosen calls), temp directories, one machine. A real power cut, a different
