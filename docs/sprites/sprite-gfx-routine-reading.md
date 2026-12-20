@@ -101,6 +101,8 @@ and both were measured by lowering them until a verdict on vanilla moved:
 | `DEFAULT_PROBE_BUDGET` | 1500 | 159 |
 | `DEFAULT_PROBE_DEPTH` | 64 | 5 |
 
+Since #1438 the budget is ONE counter for a whole top-level probe, nested calls included, where it used to be refilled for every nested call and a chain of branching calls cost twice as much per level. The 159 above was measured under the old per-call counter and not re-measured; the corpus tests pass at 1500 under the shared one. The next paragraph describes the old per-call count.
+
 The budget counts distinct `(address, M, X)` states across every branch
 side, not straight-line length, so a branchy non-returning dispatcher
 reaches it well short of 1500 real instructions. Before, exhausting it read
