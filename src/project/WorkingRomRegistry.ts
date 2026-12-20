@@ -635,7 +635,8 @@ export class WorkingRomRegistry {
 /**
  * Both areas as the working copy should hold them. A layer in BOTH is what a
  * crash mid-move in an older build, or a pull, leaves; it is applied, and its
- * redo copy is dropped from disk too (best effort) rather than offered as a
+ * redo copy is dropped from disk too (best effort, only when its bytes are
+ * identical to the applied file; otherwise kept) rather than offered as a
  * redo that would either refuse as stale or apply the layer twice, or left
  * as the top redo file where every redo would refuse. Duplicates are dropped
  * only after the applied area has loaded, so a damaged applied layer makes the
@@ -648,8 +649,8 @@ function persistedOps(directory: string): { applied: Layer[]; redo: Layer[] } {
   sweepRedoAsides(directory)
   const applied = loadLayers(directory) // throws on a damaged layer, before anything is deleted
   const ids = new Set(applied.map(l => l.id))
-  dropRedoDuplicates(directory, ids)
-  return { applied, redo: loadRedoLayers(directory).filter(l => !ids.has(l.id)) }
+  const duplicates = dropRedoDuplicates(directory, ids)
+  return { applied, redo: loadRedoLayers(directory).filter(l => !duplicates.has(l.id)) }
 }
 
 /**

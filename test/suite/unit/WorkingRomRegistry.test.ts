@@ -160,7 +160,12 @@ describe('WorkingRomRegistry', () => {
 
     const persisted = loadLayers(r1.project.directory)
     expect(persisted).toHaveLength(1)
-    expect(persisted[0].ops[0]).toEqual({ address: '$00B2CE', old: '$391F', new: '$03E0' })
+    const first = persisted[0]
+    expect('ops' in first ? first.ops[0] : undefined).toEqual({
+      address: '$00B2CE',
+      old: '$391F',
+      new: '$03E0',
+    })
   })
 
   it('each call against the newly-committed value records its own layer, in order', () => {
@@ -699,6 +704,28 @@ describe('WorkingRomRegistry', () => {
       for (const id of found) expect(id).toMatch(/^edit-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/)
     })
 
+    // Persist order: the aside is taken only after the temp layer is on disk, so a failed
+    // write never touches ops/redo, even when an aside restore would also have failed.
+    it('a failed temp write leaves redo untouched: no rename of ops/redo is attempted', () => {
+      const { manifestPath, dir, mine } = editedOnce()
+      working.undo(manifestPath)
+      const renames: string[] = []
+      fsFault.hook = (call, target) => {
+        if (call === 'renameSync') {
+          renames.push(target)
+          throw new Error('locked')
+        }
+        if ((call === 'openSync' || call === 'writeFileSync') && isTmp(target))
+          throw new Error('disk full')
+      }
+      expect(working.setWord(manifestPath, wr('$391F', '$2000')).status).toBe('io-error')
+      fsFault.hook = null
+
+      expect(renames.filter(t => inRedo(t) || t.endsWith(`${path.sep}redo`))).toEqual([])
+      expect(loadRedoLayers(dir).map(l => l.id)).toEqual([mine])
+      expect(asidesIn(dir)).toEqual([])
+    })
+
     it('undo whose move fails keeps the layer applied, in memory and on disk', () => {
       const { manifestPath, w, dir, mine } = editedOnce()
       fsFault.hook = call => {
@@ -904,7 +931,7 @@ describe('WorkingRomRegistry', () => {
       expect(working.setWord(manifestPath, wr('$391F', '$3000')).status).toBe('ok')
       fsFault.hook = null
 
-      expect(loadLayers(dir).map(l => l.ops?.[0]?.new)).toEqual(['$3000'])
+      expect(loadLayers(dir).map(l => ('ops' in l ? l.ops[0]?.new : undefined))).toEqual(['$3000'])
       expect(loadRedoLayers(dir)).toEqual([])
       expect(asidesIn(dir)).toEqual([]) // renamed to redo.dead first, so it never looks live
       expect(deadIn(dir)).toHaveLength(1)
@@ -970,7 +997,7 @@ describe('WorkingRomRegistry', () => {
       expect(working.setWord(manifestPath, wr('$391F', '$3000')).status).toBe('ok')
 
       const f = fresh(manifestPath)
-      expect(f.working.stack.map(l => l.ops?.[0]?.new)).toEqual(['$3000'])
+      expect(f.working.stack.map(l => ('ops' in l ? l.ops[0]?.new : undefined))).toEqual(['$3000'])
       expect(f.working.redoStack).toEqual([]) // not resurrected
       expect(asidesIn(dir)).toHaveLength(1)
       expect(loadRedoLayers(dir)).toEqual([])
@@ -1182,7 +1209,10 @@ describe('WorkingRomRegistry', () => {
       expect(tmpsIn(dir)).toHaveLength(1)
       expect(loadLayers(dir)).toHaveLength(1)
       expect(working.setWord(manifestPath, wr('$1000', '$3000')).status).toBe('ok')
-      expect(loadLayers(dir).map(l => l.ops?.[0]?.new)).toEqual(['$1000', '$3000'])
+      expect(loadLayers(dir).map(l => ('ops' in l ? l.ops[0]?.new : undefined))).toEqual([
+        '$1000',
+        '$3000',
+      ])
       expect(fresh(manifestPath).working.stack).toHaveLength(2)
     })
 

@@ -133,7 +133,25 @@ removed (a stray `.tmp` is never a layer: the reader keeps an exact `.json`
 suffix). Only the exact generated names (directories for asides) are touched;
 a folder like `redo.gone-notes` or `redo.gone.x-mine`, and `ops/redo` when it
 is a file, are never touched, and neither is an aside in the older
-`redo.gone.NNNN-<pid>-<time>` shape, which names no layer id to prove.
+`redo.gone.NNNN-<pid>-<time>` shape, which names no layer id to prove. Names
+of the exact generated shape, `redo.gone.*` and `redo.dead.*`, are owned by
+HackBench: a `redo.dead.<x>-<n>-<7+ lowercase alphanumerics>` folder is
+deleted even if a user made it.
+
+The proof (the set of layer ids committed on disk) is computed once per sweep,
+not once per aside. One case looks like lost history and is not: an aside whose
+edit committed, but whose only redo copy moved into a LATER aside, is not
+proven by a layer on disk that is still there, so it stays hidden forever and
+looks like a genuine hidden one. Moving it back by hand would bring back stale
+history. To tell: compare its layer ids with those in `ops/` and `ops/redo/`;
+if all of them appear there, it is stale and can be deleted.
+
+A redo copy found next to an applied layer with the same id is deleted only
+when its bytes are identical to the applied file; a same-id file with different
+content is kept untouched.
+
+Known cost: a slow read parses each layer file twice (once to load, once for
+the id check); PR 2 (#1442) removes the second parse.
 
 Evidence scope: unit tests with injected failures (a mocked `fs` throwing at
 chosen calls), temp directories, one machine. A real power cut, a different

@@ -568,6 +568,31 @@ describe('OpsStore redo area', () => {
       ).toEqual(['0003.json.tmp', 'x.tmp'])
     })
 
+    it('keeps non-layer names ending .<our pid>.tmp, and temps of pid 0 or an unsafe pid', () => {
+      fs.mkdirSync(ops(), { recursive: true })
+      const kept = [
+        `draft.json.${process.pid}.tmp`,
+        `0003.json.${process.pid}.bak.tmp`,
+        `notes.${process.pid}.tmp`,
+        '0003.json.0.tmp',
+        '0004.json.99999999999999999999.tmp',
+      ]
+      for (const n of kept) fs.writeFileSync(path.join(ops(), n), 'x')
+      fs.writeFileSync(path.join(ops(), `0005.json.${process.pid}.tmp`), 'x')
+      sweepRedoAsides(tmp)
+      expect(fs.readdirSync(ops()).sort()).toEqual([...kept].sort())
+    })
+
+    // The generated shape of a dead folder is owned by HackBench, even if a user typed it.
+    it('deletes a redo.dead folder of the exact generated shape, whoever made it', () => {
+      fs.mkdirSync(ops(), { recursive: true })
+      const d = path.join(ops(), 'redo.dead.x-4242-abcdefg')
+      fs.mkdirSync(d)
+      put(d, '0000.json', 'R1')
+      sweepRedoAsides(tmp)
+      expect(fs.existsSync(d)).toBe(false)
+    })
+
     it('does not restore on open, whichever way the folders stand', () => {
       const { aside } = crashedAfterAside()
       sweepRedoAsides(tmp)
@@ -577,13 +602,30 @@ describe('OpsStore redo area', () => {
   })
 
   // The applied area must load before anything is deleted for being a duplicate.
-  it('dropRedoDuplicates removes only the redo copies of the named applied ids', () => {
+  it('dropRedoDuplicates removes only byte-identical redo copies of the named applied ids', () => {
+    appendLayer(tmp, layer('A'))
     pushRedoLayer(tmp, layer('X'))
     pushRedoLayer(tmp, layer('A'))
-    dropRedoDuplicates(tmp, new Set(['A']))
+    expect([...dropRedoDuplicates(tmp, new Set(['A']))]).toEqual(['A'])
     expect(loadRedoLayers(tmp).map(l => l.id)).toEqual(['X'])
-    dropRedoDuplicates(tmp, new Set())
+    expect(dropRedoDuplicates(tmp, new Set()).size).toBe(0)
     expect(loadRedoLayers(tmp).map(l => l.id)).toEqual(['X'])
+  })
+
+  it('dropRedoDuplicates keeps a same-id redo copy whose ops differ, untouched', () => {
+    appendLayer(tmp, layer('A'))
+    const other: Layer = { ...layer('A'), label: 'a different history' }
+    pushRedoLayer(tmp, other)
+    const file = path.join(
+      tmp,
+      OPS_DIR,
+      REDO_DIR,
+      fs.readdirSync(path.join(tmp, OPS_DIR, REDO_DIR))[0],
+    )
+    const before = fs.readFileSync(file)
+    expect(dropRedoDuplicates(tmp, new Set(['A'])).size).toBe(0)
+    expect(fs.readFileSync(file).equals(before)).toBe(true)
+    expect(loadRedoLayers(tmp)).toEqual([other])
   })
 
   // Documented placement: numbers by value (leading zeros ignored), then any

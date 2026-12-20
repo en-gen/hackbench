@@ -499,28 +499,55 @@ export function sweepRedoAsides(projectDirectory: string): void {
 }
 
 /**
- * Removes the redo copy of every layer whose id is in `appliedIds`: what a
- * crash mid-move in an older build, or a pull, can leave. Left on disk, a
- * duplicate at the top of `redo/` makes every redo refuse (the top is not the
- * layer redo names) and an undo write a second copy. The caller passes the ids
+ * Removes the redo copy of a layer only when disk proves it redundant: its
+ * bytes are IDENTICAL to the applied layer file carrying the same id. What a
+ * crash mid-move in an older build, or a pull, leaves is such a byte-for-byte
+ * copy; left on disk at the top of `redo/` it makes every redo refuse and an
+ * undo write a second copy. A redo file with a matching id but different bytes
+ * is someone's other history and is kept untouched. The caller passes the ids
  * of an applied area that LOADED, so a damaged applied layer never causes a
- * redo copy to be deleted. Best effort per file.
+ * redo copy to be deleted. Returns the ids proven duplicate (deleted or not,
+ * so a failed unlink is still filtered in memory); best effort per file.
  */
 export function dropRedoDuplicates(
   projectDirectory: string,
   appliedIds: ReadonlySet<string>,
-): void {
-  const dir = redoDir(projectDirectory)
-  for (const f of layerFiles(dir)) {
-    const file = path.join(dir, f)
+): Set<string> {
+  const duplicates = new Set<string>()
+  const redo = redoDir(projectDirectory)
+  const redoFiles = layerFiles(redo)
+  if (redoFiles.length === 0 || appliedIds.size === 0) return duplicates
+  const applied = opsDir(projectDirectory)
+  const appliedBytes = new Map<string, Buffer[]>()
+  for (const f of layerFiles(applied)) {
+    const file = path.join(applied, f)
     const id = layerIdOf(file)
     if (id === undefined || !appliedIds.has(id)) continue
+    try {
+      appliedBytes.set(id, [...(appliedBytes.get(id) ?? []), fs.readFileSync(file)])
+    } catch {
+      // Unreadable: nothing proves a copy redundant.
+    }
+  }
+  for (const f of redoFiles) {
+    const file = path.join(redo, f)
+    const id = layerIdOf(file)
+    if (id === undefined) continue
+    let bytes: Buffer
+    try {
+      bytes = fs.readFileSync(file)
+    } catch {
+      continue
+    }
+    if (!appliedBytes.get(id)?.some(b => b.equals(bytes))) continue
+    duplicates.add(id)
     try {
       fs.unlinkSync(file)
     } catch {
       // Still filtered out in memory; the next open tries again.
     }
   }
+  return duplicates
 }
 
 /** A layer file's id as written in its JSON, or undefined for one that is not JSON or has no string id. */
