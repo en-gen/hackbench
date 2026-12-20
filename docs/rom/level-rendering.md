@@ -306,9 +306,11 @@ tiles, with both sides starting on the same tiles. A difference counts there
 only when its cell does not already differ in the blank run of the same case,
 so the blank rows keep their meaning. The cost of that rule: a cell that
 already differs on the blank grid hides any filled difference in the same
-cell. The adversarial review of this change counted 7,251 cases per fill whose
-blank run differs and which add no new cell; a fault confined to those cells
-is not seen here. Each filled row names the page-byte cause and the cells it
+cell. Of the 241,205 cases compared, 7,811 differ on the blank grid. Of those,
+7,251 add no new cell on the page 1 fill, and separately 7,251 on the random
+fill: measured for each fill with this sweep (vanilla, one machine,
+2026-12-20, a one-off count, not a pinned test). A fault confined to those
+cells is not seen here. Each filled row names the page-byte cause and the cells it
 covers (`KNOWN_FILLED`, #1107). Vanilla, one machine, 2026-12-20: the wide
 runs differ on 8 of 8 blank cases (all drift, each tile copied a screen right
 per row) and add nothing on the fills. The filled runs add 2,846 cases with a
