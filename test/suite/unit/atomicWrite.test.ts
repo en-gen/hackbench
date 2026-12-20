@@ -142,6 +142,34 @@ describe('renameWithRetry', () => {
     expect(fs.readFileSync(to, 'utf8')).toBe('x')
   })
 
+  // The attempt budget is 5: a rename that fails n times (n = 1..4) and then
+  // works succeeds on call n + 1; five failures exhaust it and rethrow.
+  it.each([1, 2, 3, 4])('succeeds on call %i + 1 after %i busy failures', n => {
+    const from = path.join(dir, 'from')
+    const to = path.join(dir, 'to')
+    fs.writeFileSync(from, 'x')
+    hooks.rename = () => {
+      if (hooks.renameCalls <= n) throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+      hooks.rename = undefined
+      hooks.renameCalls--
+      fs.renameSync(from, to)
+    }
+    renameWithRetry(from, to)
+    expect(hooks.renameCalls).toBe(n + 1)
+    expect(fs.readFileSync(to, 'utf8')).toBe('x')
+  })
+
+  it('rethrows the busy error once all 5 attempts have failed, and leaves the source', () => {
+    const from = path.join(dir, 'from')
+    fs.writeFileSync(from, 'x')
+    hooks.rename = () => {
+      throw Object.assign(new Error('still busy'), { code: 'EACCES' })
+    }
+    expect(() => renameWithRetry(from, path.join(dir, 'to'))).toThrow('still busy')
+    expect(hooks.renameCalls).toBe(5)
+    expect(fs.existsSync(from)).toBe(true)
+  })
+
   it('rethrows any other error at once, without a retry', () => {
     hooks.rename = () => {
       throw Object.assign(new Error('io'), { code: 'EIO' })

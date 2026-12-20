@@ -15,6 +15,7 @@ import {
   moveRedoToLayers,
   restoreRedoAside,
   setRedoAside,
+  sweepRedoAsides,
   stageLayer,
   commitLayer,
   loadLayers,
@@ -273,20 +274,119 @@ describe('OpsStore redo area', () => {
   it('setRedoAside hides the whole redo history at once and restoreRedoAside brings it back', () => {
     pushRedoLayer(tmp, layer('L1'))
     pushRedoLayer(tmp, layer('L2'))
-    const aside = setRedoAside(tmp) as string
+    const staged = stageLayer(tmp, layer('E'))
+    const aside = setRedoAside(tmp, staged) as string
     expect(loadRedoLayers(tmp)).toEqual([])
     expect(opsStamp(tmp).key).not.toContain('redo.gone')
     restoreRedoAside(tmp, aside)
     expect(loadRedoLayers(tmp).map(l => l.id)).toEqual(['L1', 'L2'])
-    expect(setRedoAside(path.join(tmp, 'nothing'))).toBeUndefined()
+    expect(setRedoAside(path.join(tmp, 'nothing'), staged)).toBeUndefined()
   })
 
-  it('dropRedoDuplicates removes only the redo copies of applied layers', () => {
-    appendLayer(tmp, layer('A'))
+  // F6: nothing to set aside, so nothing is renamed.
+  it('setRedoAside leaves a redo folder with no layer files where it is', () => {
+    const redo = path.join(tmp, OPS_DIR, REDO_DIR)
+    fs.mkdirSync(redo, { recursive: true })
+    fs.writeFileSync(path.join(redo, 'notes.txt'), 'hand note')
+    const staged = stageLayer(tmp, layer('E'))
+    expect(setRedoAside(tmp, staged)).toBeUndefined()
+    expect(fs.existsSync(path.join(redo, 'notes.txt'))).toBe(true)
+    expect(fs.readdirSync(path.join(tmp, OPS_DIR)).filter(f => f.startsWith('redo.gone'))).toEqual(
+      [],
+    )
+  })
+
+  // F1: the aside is the only copy of the redo history until its edit commits.
+  describe('sweepRedoAsides', () => {
+    const asides = (): string[] =>
+      fs.readdirSync(path.join(tmp, OPS_DIR)).filter(f => f.startsWith('redo.gone'))
+
+    it('puts the redo history back when its edit never committed (crash after the aside)', () => {
+      pushRedoLayer(tmp, layer('L1'))
+      pushRedoLayer(tmp, layer('L2'))
+      const staged = stageLayer(tmp, layer('E'))
+      setRedoAside(tmp, staged) // crash here: no commit, no restore
+      expect(loadRedoLayers(tmp)).toEqual([])
+
+      sweepRedoAsides(tmp)
+
+      expect(loadRedoLayers(tmp).map(l => l.id)).toEqual(['L1', 'L2'])
+      expect(loadLayers(tmp)).toEqual([])
+      expect(asides()).toEqual([])
+      // The abandoned temp is not a layer and goes too (F5).
+      expect(fs.readdirSync(path.join(tmp, OPS_DIR)).filter(f => f.endsWith('.tmp'))).toEqual([])
+    })
+
+    it('drops the aside once its edit committed (crash before the delete)', () => {
+      pushRedoLayer(tmp, layer('L1'))
+      const staged = stageLayer(tmp, layer('E'))
+      setRedoAside(tmp, staged)
+      commitLayer(staged)
+
+      sweepRedoAsides(tmp)
+
+      expect(loadRedoLayers(tmp)).toEqual([])
+      expect(loadLayers(tmp).map(l => l.id)).toEqual(['E'])
+      expect(asides()).toEqual([])
+    })
+
+    it('drops the aside rather than replace a redo folder that exists again', () => {
+      pushRedoLayer(tmp, layer('OLD'))
+      const staged = stageLayer(tmp, layer('E'))
+      setRedoAside(tmp, staged)
+      pushRedoLayer(tmp, layer('NEWER')) // redo/ is back, with different content
+
+      sweepRedoAsides(tmp)
+
+      expect(loadRedoLayers(tmp).map(l => l.id)).toEqual(['NEWER'])
+      expect(asides()).toEqual([])
+    })
+
+    // F4: only the exact generated shape, and only directories.
+    it('leaves a file or folder that merely starts with redo.gone', () => {
+      const ops = path.join(tmp, OPS_DIR)
+      fs.mkdirSync(ops, { recursive: true })
+      fs.writeFileSync(path.join(ops, 'redo.gone-notes.txt'), 'mine')
+      fs.mkdirSync(path.join(ops, 'redo.gone-by-hand'))
+      fs.writeFileSync(path.join(ops, 'redo.gone.0001-1-abc'), 'a file, not a directory')
+      sweepRedoAsides(tmp)
+      expect(fs.readdirSync(ops).sort()).toEqual([
+        'redo.gone-by-hand',
+        'redo.gone-notes.txt',
+        'redo.gone.0001-1-abc',
+      ])
+    })
+
+    it('removes only a temp of the exact generated shape', () => {
+      const ops = path.join(tmp, OPS_DIR)
+      fs.mkdirSync(ops, { recursive: true })
+      for (const n of ['0003.json.4242.tmp', 'draft.json.4242.tmp', '0003.json.tmp', 'x.tmp'])
+        fs.writeFileSync(path.join(ops, n), 'x')
+      sweepRedoAsides(tmp)
+      expect(fs.readdirSync(ops).sort()).toEqual(['0003.json.tmp', 'draft.json.4242.tmp', 'x.tmp'])
+    })
+  })
+
+  // The applied area must load before anything is deleted for being a duplicate.
+  it('dropRedoDuplicates removes only the redo copies of the named applied ids', () => {
     pushRedoLayer(tmp, layer('X'))
     pushRedoLayer(tmp, layer('A'))
-    dropRedoDuplicates(tmp)
+    dropRedoDuplicates(tmp, new Set(['A']))
     expect(loadRedoLayers(tmp).map(l => l.id)).toEqual(['X'])
-    expect(loadLayers(tmp).map(l => l.id)).toEqual(['A'])
+    dropRedoDuplicates(tmp, new Set())
+    expect(loadRedoLayers(tmp).map(l => l.id)).toEqual(['X'])
+  })
+
+  // Documented placement: numbers by value (leading zeros ignored), then any
+  // other .json by name.
+  it('orders by numeric value with leading zeros, and non-numeric names after the numbers', () => {
+    const area = path.join(tmp, OPS_DIR)
+    put(area, '10.json', 'T10')
+    put(area, '0002.json', 'T2')
+    put(area, 'abc.json', 'ABC')
+    put(area, '0000.json', 'T0')
+    expect(loadLayers(tmp).map(l => l.id)).toEqual(['T0', 'T2', 'T10', 'ABC'])
+    appendLayer(tmp, layer('NEXT'))
+    expect(opsNames()).toContain('0011.json')
   })
 })

@@ -487,7 +487,7 @@ export class WorkingRomRegistry {
       // touched; the aside rename comes before the commit so the layer never
       // sits on disk next to a redo future it ended.
       staged = stageLayer(dir, layer)
-      aside = setRedoAside(dir)
+      aside = setRedoAside(dir, staged)
       commitLayer(staged)
       if (aside) dropRedoAside(aside)
       return null
@@ -636,15 +636,18 @@ export class WorkingRomRegistry {
  * crash mid-move in an older build, or a pull, leaves; it is applied, and its
  * redo copy is dropped from disk too (best effort) rather than offered as a
  * redo that would either refuse as stale or apply the layer twice, or left
- * as the top redo file where every redo would refuse. A leftover aside
- * directory from a redo clear is swept here as well. Both only touch the
- * disk when something is stray, and only on a read that is already re-reading.
+ * as the top redo file where every redo would refuse. Duplicates are dropped
+ * only after the applied area has loaded, so a damaged applied layer makes the
+ * open fail with every redo copy intact. Leftovers of an interrupted edit
+ * (an aside folder, a staged temp) are settled first (sweepRedoAsides), which
+ * can put the redo history back. All of it touches the disk only when
+ * something is stray, and only on a read that is already re-reading.
  */
 function persistedOps(directory: string): { applied: Layer[]; redo: Layer[] } {
   sweepRedoAsides(directory)
-  dropRedoDuplicates(directory)
-  const applied = loadLayers(directory)
+  const applied = loadLayers(directory) // throws on a damaged layer, before anything is deleted
   const ids = new Set(applied.map(l => l.id))
+  dropRedoDuplicates(directory, ids)
   return { applied, redo: loadRedoLayers(directory).filter(l => !ids.has(l.id)) }
 }
 

@@ -108,18 +108,28 @@ lives under one directory, and the applied-stack reader is unaffected because
 it filters to `.json` and a directory is not one.
 
 A new edit stages its layer as a flushed `NNNN.json.<pid>.tmp`, renames
-`ops/redo/` aside to `ops/redo.gone.<id>/`, renames the temp file to
+`ops/redo/` aside to `ops/redo.gone.NNNN-<pid>-<time>` (NNNN is the staged
+layer; skipped when `redo/` holds no layer files), renames the temp file to
 `NNNN.json` (retrying the short Windows locks), then deletes the aside on a
-best-effort basis. A failure before the commit puts the redo folder back, so a
-refused edit changes nothing on disk. A stray `.tmp` after a crash is not a
-layer (the reader keeps an exact `.json` suffix), and a leftover aside folder
-is never read and is swept on the next open.
+best-effort basis. A failure before the commit renames the aside back and
+removes the temp, so a refused edit leaves the layers and the redo history as
+they were. If the rename back fails too, the aside is the only copy of the
+redo history: the edit is still refused, and the next open puts it back. On
+open, an aside whose `NNNN.json` never committed, with `ops/redo/` absent, is
+renamed back; any other aside is deleted. Only the exact generated aside names
+(directories) and temp names are touched; a stray `.tmp` is never a layer (the
+reader keeps an exact `.json` suffix) and is removed on open.
+
+Evidence scope: unit tests with injected failures (a mocked `fs` throwing at
+chosen calls), temp directories, one machine. A real power cut, a different
+filesystem, or a second process editing at the same instant is not tested.
 
 File names are numeric: the next one is one past the highest on disk (a gap
 cannot make a write land on an existing layer), padded to at least four
 digits, and layers sort by value so `10000.json` follows `9999.json`. A layer
 found in both folders (a pull, a crash in an older build) keeps its applied
-copy; opening removes the redo copy. A folder that cannot be read, other than
+copy; opening removes the redo copy, but only after the applied folder has
+loaded (a damaged applied layer fails the open and keeps every redo copy). A folder that cannot be read, other than
 "not found", refuses the edit rather than reading as empty. There is no lock
 between two processes on one project (#658 case 1 remains).
 

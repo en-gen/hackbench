@@ -19,6 +19,9 @@ import {
 } from '../../../src/project/WorkingRomRegistry'
 import {
   appendLayer,
+  commitLayer,
+  setRedoAside,
+  stageLayer,
   loadLayers,
   loadRedoLayers,
   opsStamp,
@@ -900,15 +903,111 @@ describe('WorkingRomRegistry', () => {
     it('a leftover aside from an earlier crash neither blocks the next edit nor is read as redo', () => {
       const { manifestPath, dir } = editedOnce()
       working.undo(manifestPath)
-      fs.mkdirSync(path.join(ops(dir), 'redo.gone.old'))
+      fs.mkdirSync(path.join(ops(dir), 'redo.gone.0099-1-abc'))
       fs.writeFileSync(
-        path.join(ops(dir), 'redo.gone.old', '0000.json'),
+        path.join(ops(dir), 'redo.gone.0099-1-abc', '0000.json'),
         '{"id":"ghost","label":"ghost","ops":[]}',
       )
       expect(fresh(manifestPath).working.redoStack).toHaveLength(1)
       expect(asidesIn(dir)).toEqual([])
-      fs.mkdirSync(path.join(ops(dir), 'redo.gone.old'))
+      fs.mkdirSync(path.join(ops(dir), 'redo.gone.0099-1-abc'))
       expect(working.setWord(manifestPath, wr('$391F', '$2000')).status).toBe('ok')
+    })
+
+    // F1: the commit fails AND the aside cannot be put back. The aside is then
+    // the only copy of the redo history; the next read must restore it.
+    it('a commit failure whose aside restore also fails: the next read has the redo history back', () => {
+      const { manifestPath, w, dir, mine } = editedOnce()
+      working.undo(manifestPath)
+      vi.useFakeTimers({ toFake: ['Date'] })
+      vi.setSystemTime(Date.now() + 10_000)
+      working.get(manifestPath) // stamps the settled state
+      fsFault.hook = (call, target) => {
+        if (call === 'renameSync' && (isTmp(target) || aside(target))) throw new Error('locked')
+      }
+
+      const r = working.setWord(manifestPath, wr('$391F', '$2000'))
+      fsFault.hook = null
+
+      expect(r.status).toBe('io-error')
+      expect(asidesIn(dir)).toHaveLength(1) // the only copy of redo, for now
+      expect(loadRedoLayers(dir)).toEqual([])
+      // Memory must not claim a redo the disk lost: the held copy is not
+      // restored when the aside could not be put back.
+      expect(w.redoStack).toEqual([])
+
+      const got = working.get(manifestPath)
+      if (got.status !== 'ok') throw new Error('unreachable')
+      expect(got.working.redoStack.map(l => l.id)).toEqual([mine])
+      expect(working.editStack(manifestPath)).toMatchObject({ status: 'ok', canRedo: true })
+      expect(loadRedoLayers(dir).map(l => l.id)).toEqual([mine])
+      expect(asidesIn(dir)).toEqual([])
+      expect(loadLayers(dir)).toEqual([])
+    })
+
+    // F1 (B): the process dies after the aside rename, before the commit.
+    it('a crash after the aside and before the commit: reopening restores the redo history', () => {
+      const { manifestPath, dir, mine } = editedOnce()
+      working.undo(manifestPath)
+      const staged = stageLayer(dir, aLayer('never', '$391F', '$2000'))
+      setRedoAside(dir, staged) // dead here: temp written, redo set aside, nothing committed
+
+      const f = fresh(manifestPath)
+      expect(f.working.redoStack.map(l => l.id)).toEqual([mine])
+      expect(f.working.stack).toEqual([])
+      expect(loadRedoLayers(dir).map(l => l.id)).toEqual([mine])
+      expect(asidesIn(dir)).toEqual([])
+      expect(tmpsIn(dir)).toEqual([])
+    })
+
+    // The edit committed and the process died before the aside delete.
+    it('a crash after the commit and before the aside delete: reopening drops the aside', () => {
+      const { manifestPath, dir } = editedOnce()
+      working.undo(manifestPath)
+      const staged = stageLayer(dir, aLayer('done', '$391F', '$2000'))
+      setRedoAside(dir, staged)
+      commitLayer(staged)
+
+      const f = fresh(manifestPath)
+      expect(f.working.stack.map(l => l.id)).toEqual(['done'])
+      expect(f.working.redoStack).toEqual([])
+      expect(asidesIn(dir)).toEqual([])
+    })
+
+    // F3: a damaged applied layer must not cost the redo copy of it.
+    it('a damaged applied layer leaves the area unreadable and its redo copy on disk', () => {
+      const { manifestPath, dir, mine } = editedOnce()
+      pushRedoLayer(dir, loadLayers(dir)[0]) // the same layer in both areas
+      // Parses and names its id, but is not a layer: the open must refuse it.
+      fs.writeFileSync(path.join(ops(dir), '0000.json'), JSON.stringify({ id: mine, label: 'x' }))
+
+      const f = new WorkingRomRegistry(romRegistry).get(manifestPath)
+      expect(f.status).not.toBe('ok')
+      const copy = path.join(ops(dir), 'redo', '0000.json')
+      expect(fs.existsSync(copy)).toBe(true)
+      expect(loadRedoLayers(dir).map(l => l.id)).toEqual([mine])
+    })
+
+    // F6: no history, no rename.
+    it('an edit with an empty redo folder renames nothing aside', () => {
+      const { manifestPath, dir } = editedOnce()
+      fs.mkdirSync(path.join(ops(dir), 'redo'), { recursive: true })
+      const renames: string[] = []
+      fsFault.hook = (call, target) => {
+        if (call === 'renameSync') renames.push(target)
+      }
+      expect(working.setWord(manifestPath, wr('$1000', '$2000')).status).toBe('ok')
+      fsFault.hook = null
+      expect(renames.filter(t => !isTmp(t))).toEqual([])
+      expect(fs.existsSync(path.join(ops(dir), 'redo'))).toBe(true)
+    })
+
+    // A hand-made file next to the folders is not ours.
+    it('opening leaves a file named like an aside but not generated by one', () => {
+      const { manifestPath, dir } = editedOnce()
+      fs.writeFileSync(path.join(ops(dir), 'redo.gone-notes.txt'), 'mine')
+      fresh(manifestPath)
+      expect(fs.existsSync(path.join(ops(dir), 'redo.gone-notes.txt'))).toBe(true)
     })
 
     // #1440 item 5. On develop a write that dies part-way leaves NNNN.json.tmp.
@@ -942,28 +1041,34 @@ describe('WorkingRomRegistry', () => {
 
     // #1440 item 6. A failed directory read must not look like "no layers":
     // develop's existsSync does exactly that, and the next layer took 0000.
-    it('a folder read error other than not-found refuses the edit and leaves layer 0 untouched', () => {
-      const { manifestPath, w, dir } = editedOnce()
-      const file0 = path.join(ops(dir), '0000.json')
-      const before = fs.readFileSync(file0, 'utf8')
-      let armed = false
-      fsFault.hook = (call, target) => {
-        if (call === 'mkdirSync' && target === ops(dir)) armed = true
-        if (!armed) return
-        // What existsSync reports for a folder it cannot read.
-        if (call === 'existsSync' && target === ops(dir)) return { value: false }
-        if (call === 'readdirSync' && target === ops(dir)) {
-          throw Object.assign(new Error('permission denied'), { code: 'EACCES' })
+    it.each(['EACCES', 'EPERM', 'ENOTDIR', 'EIO'])(
+      'a folder read error %s refuses the edit and leaves layer 0 untouched',
+      code => {
+        const { manifestPath, w, dir } = editedOnce()
+        const file0 = path.join(ops(dir), '0000.json')
+        const before = fs.readFileSync(file0, 'utf8')
+        let armed = false
+        fsFault.hook = (call, target) => {
+          if (call === 'mkdirSync' && target === ops(dir)) armed = true
+          if (!armed) return
+          // What existsSync reports for a folder it cannot read.
+          if (call === 'existsSync' && target === ops(dir)) return { value: false }
+          if (call === 'readdirSync' && target === ops(dir)) {
+            throw Object.assign(new Error('permission denied'), { code })
+          }
         }
-      }
-      const r = working.setWord(manifestPath, wr('$1000', '$2000'))
-      fsFault.hook = null
+        const r = working.setWord(manifestPath, wr('$1000', '$2000'))
+        fsFault.hook = null
 
-      expect(r).toMatchObject({ status: 'io-error', reason: expect.stringContaining('permission') })
-      expect(fs.readFileSync(file0, 'utf8')).toBe(before)
-      expect(tmpsIn(dir)).toEqual([])
-      expect(w.stack).toHaveLength(1)
-    })
+        expect(r).toMatchObject({
+          status: 'io-error',
+          reason: expect.stringContaining('permission'),
+        })
+        expect(fs.readFileSync(file0, 'utf8')).toBe(before)
+        expect(tmpsIn(dir)).toEqual([])
+        expect(w.stack).toHaveLength(1)
+      },
+    )
 
     // A held instance would hide a redo that was never restored in memory;
     // the checks below read the registry's own copy, not editStack().

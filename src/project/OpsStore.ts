@@ -42,7 +42,7 @@ function redoDir(projectDirectory: string): string {
   return path.join(opsDir(projectDirectory), REDO_DIR)
 }
 
-/** Where `clearRedo` moves `ops/redo/` aside; a name starting this way is never a layer area. */
+/** Prefix of the directory `setRedoAside` moves `ops/redo/` to; never a layer area. */
 const ASIDE_PREFIX = 'redo.gone'
 
 const NUMBERED = /^(\d+)\.json$/
@@ -371,18 +371,27 @@ export function moveRedoToLayers(projectDirectory: string, expectedId: string): 
 /**
  * Ends the redo future by renaming `ops/redo/` aside: one atomic step, where
  * a recursive delete that dies part-way strands half the history. Returns the
- * aside directory, or undefined when there was no redo area. The caller
- * deletes it (dropRedoAside) once the new layer has committed, or puts it back
- * (restoreRedoAside). The name is unique so an aside left by a crash never
- * blocks this rename.
+ * aside directory, or undefined when there is nothing to set aside (no redo
+ * folder, or one with no layer files, which is left alone). The caller deletes
+ * it (dropRedoAside) once the new layer has committed, or puts it back
+ * (restoreRedoAside).
+ *
+ * The aside is named `redo.gone.<NNNN>-<pid>-<time>`, NNNN being the staged
+ * layer whose commit makes the aside garbage, so a crash leaves enough on disk
+ * for sweepRedoAsides to tell "edit committed, drop it" from "edit never
+ * happened, put it back". Without a staged layer (clearRedo, which deletes
+ * straight away) the key is `clear`: nothing to restore.
  */
-export function setRedoAside(projectDirectory: string): string | undefined {
+export function setRedoAside(projectDirectory: string, staged?: StagedLayer): string | undefined {
+  const redo = redoDir(projectDirectory)
+  if (layerFiles(redo).length === 0) return undefined // throws on a real read error, so the edit is refused
+  const key = staged ? path.basename(staged.final, '.json') : 'clear'
   const aside = path.join(
     opsDir(projectDirectory),
-    `${ASIDE_PREFIX}.${Date.now().toString(36)}-${process.pid}`,
+    `${ASIDE_PREFIX}.${key}-${process.pid}-${Date.now().toString(36)}`,
   )
   try {
-    renameWithRetry(redoDir(projectDirectory), aside)
+    renameWithRetry(redo, aside)
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined
     throw err
@@ -397,45 +406,81 @@ export function restoreRedoAside(projectDirectory: string, aside: string): void 
 
 /**
  * Deletes an aside directory, best effort: a failure leaves a stray directory
- * that load and opsStamp never read and sweepRedoAsides removes on the next open.
+ * that load and opsStamp never read and sweepRedoAsides settles on the next open.
  */
 export function dropRedoAside(aside: string): void {
   try {
     fs.rmSync(aside, { recursive: true, force: true })
   } catch {
-    // Swept on the next open.
+    // Settled on the next open.
   }
 }
 
-/** Removes every leftover aside directory under `ops/`, best effort. */
+/** Exactly what setRedoAside generates; anything else under `ops/` is not ours to touch. */
+const ASIDE_NAME = /^redo\.gone\.(\d+|clear)-\d+-[0-9a-z]+$/
+/** Exactly what stageLayer generates: `NNNN.json.<pid>.tmp`. */
+const STAGED_TMP = /^\d+\.json\.\d+\.tmp$/
+
+/**
+ * Settles what a crash left under `ops/`, best effort, on open:
+ * - an aside directory (generated name, directories only) whose edit never
+ *   committed (`ops/<NNNN>.json` absent) while `ops/redo/` is absent holds the
+ *   ONLY copy of the redo history, so it is renamed back; otherwise it is
+ *   garbage and removed;
+ * - a staged temp (`NNNN.json.<pid>.tmp`) is never a layer, so it is removed.
+ * Evidence scope: unit tests with injected failures, one machine. A second
+ * process editing the same project at the same instant is not guarded.
+ */
 export function sweepRedoAsides(projectDirectory: string): void {
   const dir = opsDir(projectDirectory)
-  let names: string[]
+  let entries: fs.Dirent[]
   try {
-    names = fs.readdirSync(dir)
+    entries = fs.readdirSync(dir, { withFileTypes: true })
   } catch {
     return
   }
-  for (const n of names) if (n.startsWith(ASIDE_PREFIX)) dropRedoAside(path.join(dir, n))
+  for (const e of entries) {
+    const full = path.join(dir, e.name)
+    if (e.isFile() && STAGED_TMP.test(e.name)) {
+      try {
+        fs.unlinkSync(full)
+      } catch {
+        // Still not a layer; the next open tries again.
+      }
+      continue
+    }
+    const m = e.isDirectory() ? ASIDE_NAME.exec(e.name) : null
+    if (!m) continue
+    const committed = m[1] === 'clear' || fs.existsSync(path.join(dir, `${m[1]}.json`))
+    if (!committed && !fs.existsSync(redoDir(projectDirectory))) {
+      try {
+        restoreRedoAside(projectDirectory, full)
+        continue
+      } catch {
+        continue // keep it: dropping it would lose the history; the next open tries again
+      }
+    }
+    dropRedoAside(full)
+  }
 }
 
 /**
- * Removes the redo copy of every layer that is also applied: what a crash
- * mid-move in an older build, or a pull, can leave. Left on disk, a duplicate
- * at the top of `redo/` makes every redo refuse (the top is not the layer
- * redo names) and an undo write a second copy. Best effort per file.
+ * Removes the redo copy of every layer whose id is in `appliedIds`: what a
+ * crash mid-move in an older build, or a pull, can leave. Left on disk, a
+ * duplicate at the top of `redo/` makes every redo refuse (the top is not the
+ * layer redo names) and an undo write a second copy. The caller passes the ids
+ * of an applied area that LOADED, so a damaged applied layer never causes a
+ * redo copy to be deleted. Best effort per file.
  */
-export function dropRedoDuplicates(projectDirectory: string): void {
-  const applied = new Set<string>()
-  for (const f of layerFiles(opsDir(projectDirectory))) {
-    const id = layerIdOf(path.join(opsDir(projectDirectory), f))
-    if (id !== undefined) applied.add(id)
-  }
+export function dropRedoDuplicates(
+  projectDirectory: string,
+  appliedIds: ReadonlySet<string>,
+): void {
   const dir = redoDir(projectDirectory)
   for (const f of layerFiles(dir)) {
     const file = path.join(dir, f)
     const id = layerIdOf(file)
-    if (id === undefined || !applied.has(id)) continue
+    if (id === undefined || !appliedIds.has(id)) continue
     try {
       fs.unlinkSync(file)
     } catch {
