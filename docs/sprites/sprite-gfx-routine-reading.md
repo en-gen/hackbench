@@ -98,12 +98,12 @@ and both were measured by lowering them until a verdict on vanilla moved:
 
 | Ceiling | Value | Lowest value that still changes nothing |
 |---|---|---|
-| `DEFAULT_PROBE_BUDGET` | 4000 | not re-bisected; peak charged cost 1643 (see below) |
+| `DEFAULT_PROBE_BUDGET` | 4000 | not re-bisected; peak charge 1473 (see below) |
 | `DEFAULT_PROBE_DEPTH` | 64 | 5 |
 
-Since #1438 the budget is ONE counter for a whole top-level probe, nested calls included, where it used to be refilled for every nested call and a chain of branching calls cost twice as much per level. A remembered callee is charged the steps it cost when it was decided, so the same calls cost the same in either order. Real work per top-level probe stays bounded by the budget, since a charge is not work. The old per-call lowest value (159) is superseded. Measured peak charged cost of one top-level probe, per ROM: vanilla 1597, magic 1597, GPW 2 1643, GPW 1.2 1594, Invictus 1624, Kaizo 1613, 7VL 1614 (7 ROMs x 201 ids through `readGfxRoutines` and the same ids through `walkHandler`; one run, one machine). 4000 is about 2.4x the worst. Against `origin/develop`, all 201 readings on all 7 ROMs are identical, and `walkHandler` reached sets, stops and tile stores are identical on every id; branch lists differ only by extra sites the re-walks now report (id $88 reports a different accumulator at two sites).
+Since #1438 the budget is ONE counter for a whole top-level probe, nested calls included, where it used to be refilled for every nested call and a chain of branching calls cost twice as much per level. A probe is charged the sum of the OWN steps (without callees) of every distinct routine state it reaches, each counted once, whether that state was decided just now or remembered; so the same calls cost the same in either order, a helper called many times costs once, and a remembered callee cannot overdraw the budget into a decision. Real work per top-level probe stays bounded by the budget, since a charge is not work. The old per-call lowest value (159) is superseded. Measured peak charge of one top-level probe, per ROM: vanilla 1427, magic 1427, GPW 2 1473, GPW 1.2 1424, Invictus 1454, a seventh cart 1443, 7VL 1444 (7 ROMs x 201 ids through `walkHandler`; one run, one machine); real steps peaked at 629-664. 4000 is about 2.7x the worst charge. An earlier scheme that charged a remembered callee its whole recorded cost compounded (a helper called k times per level, n deep, cost about k^n) and was dropped.
 
-Verdicts of two callees that share a JMP tail cost the same in either order too, because a remembered callee is charged what it cost, not what it would cost now. Stops can still differ by order when `insnBudget` binds (inherent to re-walks).
+Two callees sharing a JMP tail are two routine states and cost their own steps each, in either order. What this does NOT cover: a remembered verdict still skips the depth cap (as before #1438), so `probeDepth` refusals may depend on how deep the first caller was; and `stops` can still differ by order when `insnBudget` binds (inherent to re-walks). The reported `stops` are sorted alphabetically, so the text the reader prints is stable.
 
 Before #1438 the budget counted distinct `(address, M, X)` states per call, not straight-line length, so a branchy non-returning dispatcher
 reaches it well short of the budget (1500 then) in real instructions. Before, exhausting it read
@@ -404,7 +404,7 @@ and left 4:
 
 Three confirmation mutants were then run to check the new tests were not
 passing for the wrong reason: `DEFAULT_PROBE_BUDGET` 1500 to 158 (killed;
-the corpus needs 159 under the old per-call counter; the shared one peaks at 1643 charged), and the floor losing $2B instead of $1F (killed).
+the corpus needs 159 under the old per-call counter; the shared one peaks at 1473 charged), and the floor losing $2B instead of $1F (killed).
 Nothing here says the suite has no other holes. It says these 29 are
 covered.
 
