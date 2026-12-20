@@ -111,13 +111,21 @@ interface DrawnCell {
  * below their grid row. With a finite `period` the shifted grid wraps in it, as
  * the PPU's BG plane does; rows outside the screen are clipped. The planes never
  * overlap, clear where no tile draws.
+ *
+ * Rows go last to first, and an 8-pixel run of a plane is written once, by the
+ * last row (in row order) to write it there: an image wrapped down a vertical map
+ * puts 13 rows on one spot of $0F7 (#1444). A run is claimed per plane, as a cell
+ * only overwrites the plane its quadrant's priority picks, and an undefined cell
+ * claims nothing. `drew` still sees every row, overwritten ones too. `stats`
+ * counts the row copies that wrote anything, for tests.
  */
-function drawPlanes(
+export function drawPlanes(
   isVertical: boolean,
   screen: number,
   rows: number,
   { dy, period = Infinity }: { dy: number; period?: number },
   cellAt: (x: number, y: number) => DrawnCell | undefined,
+  stats?: { drawn: number },
 ): [Plane, Plane] {
   const { w, h } = screenTiles(isVertical)
   const x0 = isVertical ? 0 : screen * w
@@ -126,14 +134,29 @@ function drawPlanes(
   const height = h * 16
   const planes = [0, 1].map(() => new Uint8ClampedArray(width * height * 4))
   const drew = [false, false]
-  for (let y = 0; y < rows; y++) {
+  // One flag per plane per 8-pixel run: [pixel row][cell][half][plane].
+  const claimed = new Uint8Array(height * w * 4)
+  // Which of a cell's 32 runs (row * 2 + half) hold a pixel, once per drawn cell: a hidden row still sets `drew`.
+  const inks = new Map<Uint8ClampedArray, number>()
+  const inkOf = (rgba: Uint8ClampedArray) => {
+    let ink = inks.get(rgba)
+    if (ink === undefined) {
+      ink = 0
+      for (let i = 3; i < 1024; i += 4) if (rgba[i]) ink |= 1 << (i >> 5)
+      inks.set(rgba, ink)
+    }
+    return ink
+  }
+  for (let y = rows - 1; y >= 0; y--) {
     const shifted = y * 16 + dy
     const base = Number.isFinite(period) ? ((shifted % period) + period) % period : shifted
     // Every copy of this row, one per period, that reaches the screen.
     const copies = Number.isFinite(period) ? Math.ceil((top + height - base) / period) : 1
-    for (let k = Math.ceil((top - 15 - base) / period) || 0; k < copies; k++) {
+    const first = Math.ceil((top - 15 - base) / period) || 0
+    for (let k = copies - 1; k >= first; k--) {
       const at = base + k * (Number.isFinite(period) ? period : 0)
       if (at + 16 <= top || at >= top + height) continue
+      let wrote = false
       for (let x = 0; x < w; x++) {
         const cell = cellAt(x0 + x, y)
         if (!cell) continue
@@ -147,12 +170,17 @@ function drawPlanes(
           for (let py = qy; py < qy + 8; py++) {
             const outY = at + py - top
             if (outY < 0 || outY >= height) continue
+            const run = ((outY * w + x) * 2 + (qx >> 3)) * 2 + p
+            if (!drew[p]) drew[p] = ((inkOf(cell.rgba) >>> (py * 2 + (qx >> 3))) & 1) === 1
+            if (claimed[run]) continue
+            claimed[run] = 1
+            wrote = true
             const row = cell.rgba.subarray((py * 16 + qx) * 4, (py * 16 + qx + 8) * 4)
-            if (!drew[p]) drew[p] = row.some((v, i) => i % 4 === 3 && v !== 0)
             planes[p]!.set(row, (outY * width + x * 16 + qx) * 4)
           }
         }
       }
+      if (wrote && stats) stats.drawn++
     }
   }
   return [drew[0] ? planes[0]! : null, drew[1] ? planes[1]! : null]
