@@ -187,9 +187,9 @@ const FILLED_CAUSES: FilledCause[] = [
   // Only rows 0, 2, 4...: the top row of each pair; the bottom row's setPage0 is right.
   [0x0db9c0, rel => rel.every(([y]) => y % 2 === 0), 'top rows, bank_0D.asm:4304-4344', [768, 768, 'e4ffb2ef59', '9f6c4f0db4'], [768, 768, 'e4ffb2ef59', '9f6c4f0db4']],
   // One cell, the second of the start row.
-  [0x0db7aa, oneCell(0, 1), 'bank_0D.asm:4108-4129', [768, 768, 'f274402f84', 'ba6f9580bd'], [330, 330, '0c07f2dc9e', 'dc0be538e5']],
+  [0x0db7aa, oneCell(0, 1), 'bank_0D.asm:4013-4034', [768, 768, 'f274402f84', 'ba6f9580bd'], [330, 330, '0c07f2dc9e', 'dc0be538e5']],
   // One cell, the first slope cell.
-  [0x0db863, oneCell(0, 0), 'first slope cell, bank_0D.asm:4013-4034', [723, 723, '7f3a7bbcbe', 'e257162753'], [418, 418, '737b908950', '55bb92a76e']],
+  [0x0db863, oneCell(0, 0), 'first slope cell, bank_0D.asm:4108-4129', [723, 723, '7f3a7bbcbe', 'e257162753'], [418, 418, '737b908950', '55bb92a76e']],
   [0x0da7c1, anyCells, 'bank_0D.asm:1762-1778', [3, 3, '770f558c6f', '2a40edff2d'], [3, 3, '770f558c6f', '2a40edff2d']],
   [0x0dbadc, anyCells, 'bank_0D.asm:4433-4470', [584, 584, '02fab913dc', '96a18f1ab7'], [584, 584, '02fab913dc', '96a18f1ab7']],
 ]
