@@ -106,7 +106,7 @@ const COMPUTED_JUMPS = [0x6c, 0x7c, 0xdc, 0xfc]
 const HALTS = [0xcb, 0xdb]
 /** Instructions that leave the accumulator holding something this walk
  *  cannot name. Anything not listed as a tracked load lands here. */
-const A_CLOBBER_EXCEPTIONS = [OP_LDA_IMM, OP_LDA_ABS, OP_LDA_ABS_X, OP_LDA_ABS_Y, OP_AND_IMM]
+const A_CLOBBER_EXCEPTIONS = [OP_LDA_IMM, OP_LDA_ABS, OP_LDA_ABS_X, OP_LDA_ABS_Y]
 
 /** Direct-page address of `SpriteNumber`. */
 const SPRITE_NUMBER_DP = 0x9e
@@ -552,6 +552,14 @@ export function walkHandler(rom: RomFile, entry: number, opts: WalkOptions): Wal
           mask: bytes[1],
           bySpriteNumber: acc.indexedByY && yHoldsSpriteNumber,
         }
+      } else if (op === OP_AND_IMM) {
+        // Any AND this walk does not evaluate changes A, so the old value
+        // must not survive it (LDA #5 : AND #3 holds 1, not 5). An 8-bit
+        // AND of a known immediate is evaluated; the rest is unknown.
+        acc =
+          m && acc.kind === 'immediate'
+            ? { kind: 'immediate', value: acc.value & bytes[1] }
+            : { kind: 'unknown' }
       } else if (op === OP_LDA_IMM && m) {
         acc = { kind: 'immediate', value: bytes[1] }
       } else if (op === OP_LDA_ABS || op === OP_LDA_ABS_X || op === OP_LDA_ABS_Y) {
