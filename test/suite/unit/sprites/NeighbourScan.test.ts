@@ -13,7 +13,7 @@ import { RomFile } from '../../../../src/rom/RomFile'
 import { SmwRom } from '../../../../src/rom/SmwRom'
 import { loadClasses } from '../../../../src/rom/sprites/interp/LoadClass'
 import { L1ModelCache } from '../../../../theia/extension/src/node/map-screen'
-import { mapSpriteFrames } from '../../../../theia/extension/src/node/map-sprites'
+import { mapSpriteFrames, mapSprites } from '../../../../theia/extension/src/node/map-sprites'
 import {
   NEIGHBOUR_EXTRA_BIT_REASON,
   neighboursOf,
@@ -23,6 +23,7 @@ import { drawnParts, Machine, RAM, runOnce } from '../../../../src/rom/sprites/i
 import { shellLoad } from '../../../../src/rom/sprites/ShellSprites'
 import { withSeed } from '../../../../src/rom/sprites/interp/SpriteSeed'
 import type { LevelSprite } from '../../../../src/rom/LevelParser'
+import type { DataBanks } from '../../../../src/rom/DataBanks'
 import {
   drawSprites,
   joinReasons,
@@ -31,6 +32,13 @@ import {
 } from '../../../../theia/extension/src/node/map-sprites'
 import { COLORS } from '../../support/mapInputs'
 import { buildSyntheticRom, SYNTHETIC_INIT_TABLE_OFFSET } from '../../support/syntheticSpriteRom'
+
+/** Which sprite ids ran (#1443): the real runOnce, recorded. */
+const ran: number[] = []
+vi.mock('../../../../src/rom/sprites/interp/SpriteRunner', async importOriginal => {
+  const real = await importOriginal<typeof import('../../../../src/rom/sprites/interp/SpriteRunner')>() // prettier-ignore
+  return { ...real, runOnce: (...a: Parameters<typeof real.runOnce>) => (ran.push(a[1]), real.runOnce(...a)) } // prettier-ignore
+})
 
 const SCANNER = 50
 const QUIET = 51
@@ -614,17 +622,24 @@ describe('companions and the neighbor run (#840)', () => {
 /** The served frames path, end to end on the scanner cart (its loader is unreadable): a $9C-like parent's child rides with it unless the parent is boxed. */
 describe('mapSpriteFrames: the parent fallback routes as the map does (#1011)', () => {
   afterEach(() => vi.restoreAllMocks())
-  const served = (parentFlags: number) => {
+  const served = (parentFlags: number, more: number[] = []) => {
     const rom = cart()
     const bytes = Uint8Array.from(rom.buffer)
     bytes[0x7fd5] = 0x20
     const at = bytes.length - 0x40
-    bytes.set([0, 0x80 | parentFlags, 0x80, SCANNER, 0x70, 0x90, QUIET, 0xff], at)
+    bytes.set([0, 0x80 | parentFlags, 0x80, SCANNER, 0x70, 0x90, QUIET, ...more, 0xff], at)
     const snes = ((at >> 15) << 16) | (0x8000 + (at & 0x7fff))
-    vi.spyOn(SmwRom.prototype, 'getLevelSpritePointer').mockReturnValue(snes)
+    const pointer = vi.spyOn(SmwRom.prototype, 'getLevelSpritePointer').mockReturnValue(snes)
     const vram = { sp1: Array.from({ length: 512 }, () => new Uint8Array(64).fill(1)) }
     const inputs = { vram, colors: COLORS, isVertical: false, screenCount: 2 }
-    return { bytes, cache: new L1ModelCache(() => ({ ok: true, inputs }) as never), rom }
+    return {
+      bytes,
+      inputs,
+      cache: new L1ModelCache(() => ({ ok: true, inputs }) as never),
+      rom,
+      pointer,
+      snes,
+    }
   }
   const reasonOf = (parentFlags: number) => {
     const { bytes, cache } = served(parentFlags)
@@ -635,5 +650,175 @@ describe('mapSpriteFrames: the parent fallback routes as the map does (#1011)', 
     expect(loadClasses(served(0).rom).status).toBe('unavailable')
     expect(reasonOf(0)).toBe('ridesWith')
     for (const flags of [0x04, 0x08, 0x0c]) expect(reasonOf(flags), `flags ${flags}`).not.toBe('ridesWith') // prettier-ignore
+  })
+
+  // #1443: the map's own reply already says who drew the child, so its frames run the child alone.
+  it("with the map's sprites loaded, a child's frames run no other sprite", () => {
+    const { bytes, cache } = served(0)
+    const map = mapSprites(cache, bytes, 'x.sfc', 0x104)
+    expect(map.status === 'ok' && map.sprites.find(s => s.index === 1)?.drawnBy).toBe(0)
+    ran.length = 0
+    expect(mapSpriteFrames(cache, bytes, 'x.sfc', 0x104, 1)).toMatchObject({ reason: 'ridesWith' })
+    expect(ran.length).toBeGreaterThan(0)
+    expect(ran.filter(id => id !== QUIET)).toEqual([])
+  })
+
+  // The reply is read for the asked sprite only: the far companion (screen 5, out of the scanner's reach) is drawn by nobody,
+  // so it must not take the answer of the child next to the scanner.
+  it("a sprite no parent drew does not take another sprite's rides-with answer", () => {
+    const { bytes, cache } = served(0, [0x70, 0x25, QUIET]) // sp(2, QUIET, 2, 7, 5)
+    const map = mapSprites(cache, bytes, 'x.sfc', 0x104)
+    if (map.status !== 'ok') throw new Error(`map unavailable: ${map.status}`)
+    expect(map.sprites.find(s => s.index === 1)?.drawnBy).toBe(0)
+    expect(map.sprites.find(s => s.index === 2)).toMatchObject({ status: 'placeholder' })
+    expect(map.sprites.find(s => s.index === 2)?.drawnBy).toBeUndefined()
+    expect(mapSpriteFrames(cache, bytes, 'x.sfc', 0x104, 2)).toMatchObject({
+      status: 'ok',
+      frames: [],
+    })
+    expect((mapSpriteFrames(cache, bytes, 'x.sfc', 0x104, 2) as { reason?: string }).reason).not.toBe('ridesWith') // prettier-ignore
+    expect(mapSpriteFrames(cache, bytes, 'x.sfc', 0x104, 1)).toMatchObject({ reason: 'ridesWith' })
+  })
+
+  // The fallback: the model builds, but the map reply's own compute throws (here: its sprite pointer read, after the
+  // frames' own read succeeded), so the frames draw the map's sprites themselves (drawnByParent) and still say ridesWith.
+  it("when the map reply's compute throws after the model builds, the frames still find the parent", () => {
+    const { bytes, cache, pointer, snes } = served(0)
+    pointer.mockReset()
+    pointer.mockImplementationOnce(() => snes).mockImplementation(() => { throw new Error('planted: compute fails') }) // prettier-ignore
+    expect(mapSpriteFrames(cache, bytes, 'x.sfc', 0x104, 1)).toMatchObject({
+      status: 'ok',
+      reason: 'ridesWith',
+    })
+    expect(pointer).toHaveBeenCalledTimes(2) // the frames' own read, then compute's, which threw
+    // The map reply is still unavailable for these bytes (an unavailable reply is not kept), for the planted reason.
+    expect(mapSprites(cache, bytes, 'x.sfc', 0x104)).toMatchObject({ status: 'unavailable' })
+    expect(JSON.stringify(mapSprites(cache, bytes, 'x.sfc', 0x104))).toContain(
+      'planted: compute fails',
+    )
+  })
+
+  // Edits, undo and redo hand out new bytes (WorkingRom.applyOnTop / withoutTop copy them); a project switch brings
+  // another ROM. Each step asks for the frames first (that call computes the map's reply for the new bytes itself), then
+  // loads the map, then asks again (now answered from the kept reply).
+  it('an edit, undo, redo or project switch never answers from the bytes before it', () => {
+    const plain = served(0)
+    const boxed = served(0x04) // the edit: bit 2 on the parent boxes it, so nothing claims the child
+    const copy = (b: Uint8Array) => Uint8Array.from(b)
+    const steps: [string, Uint8Array, string, boolean][] = [
+      ['open', plain.bytes, 'x.sfc', true],
+      ['edit', copy(boxed.bytes), 'x.sfc', false],
+      ['undo', copy(plain.bytes), 'x.sfc', true],
+      ['redo', copy(boxed.bytes), 'x.sfc', false],
+      ['switch', copy(plain.bytes), 'y.sfc', true],
+      ['switch back', copy(boxed.bytes), 'x.sfc', false],
+    ]
+    for (const [step, bytes, path, rides] of steps) {
+      const first = mapSpriteFrames(plain.cache, bytes, path, 0x104, 1) as { reason?: string }
+      expect(first.reason === 'ridesWith', `${step}, frames before the map is loaded`).toBe(rides)
+      mapSprites(plain.cache, bytes, path, 0x104)
+      const then = mapSpriteFrames(plain.cache, bytes, path, 0x104, 1) as { reason?: string }
+      expect(then.reason === 'ridesWith', `${step}, map first`).toBe(rides)
+    }
+  })
+
+  // A hand edit to meta/data-banks.json keeps the same bytes array (project-server.ts `located` calls useBanks), and
+  // L1ModelCache.useBanks drops those bytes' models; the map's reply and its frames must follow, not answer from before.
+  describe('a data-bank edit on the same bytes', () => {
+    const banks = (bank: number): DataBanks => ({ objectCode: { bank } })
+    /** A cache whose model depends on the banks: under bank $2D no sprite char is loaded, so the scanner draws nothing. */
+    const banked = () => {
+      const { bytes, inputs } = served(0)
+      let builds = 0
+      const cache = new L1ModelCache(rom => {
+        builds++
+        const moved = rom.rom.dataBanks?.objectCode?.bank === 0x2d
+        return { ok: true, inputs: { ...inputs, ...(moved ? { vram: { sp1: [] } } : {}) } } as never
+      })
+      return { bytes, cache, builds: () => builds }
+    }
+    const drawnBy = (r: ReturnType<typeof mapSprites>) =>
+      r.status === 'ok' ? r.sprites.find(s => s.index === 1)?.drawnBy : 'unavailable'
+    const reason = (r: unknown) => (r as { reason?: string }).reason
+    /** Bank $0D, the map loaded (its reply kept), then the hand edit to bank $2D on the same bytes. */
+    const edited = () => {
+      const { bytes, cache } = banked()
+      cache.useBanks(bytes, banks(0x0d))
+      expect(drawnBy(mapSprites(cache, bytes, 'x.sfc', 0x104))).toBe(0)
+      expect(reason(mapSpriteFrames(cache, bytes, 'x.sfc', 0x104, 1))).toBe('ridesWith')
+      cache.useBanks(bytes, banks(0x2d))
+      return { bytes, cache }
+    }
+
+    it('the control: a cache that only saw bank $2D has no parent for sprite 1', () => {
+      const { bytes, cache } = banked()
+      cache.useBanks(bytes, banks(0x2d))
+      expect(drawnBy(mapSprites(cache, bytes, 'x.sfc', 0x104))).toBeUndefined()
+      expect(reason(mapSpriteFrames(cache, bytes, 'x.sfc', 0x104, 1))).not.toBe('ridesWith')
+    })
+
+    it("the map's reply follows the banks", () => {
+      const { bytes, cache } = edited()
+      expect(drawnBy(mapSprites(cache, bytes, 'x.sfc', 0x104))).toBeUndefined()
+    })
+
+    it('the frames answer follows the banks', () => {
+      const { bytes, cache } = edited()
+      expect(reason(mapSpriteFrames(cache, bytes, 'x.sfc', 0x104, 1))).not.toBe('ridesWith')
+    })
+
+    // A revert ($0D, $2D, $0D) gives the first answer back, from a reply computed afresh under the new banks object, not
+    // the one kept from before the edit; the step in between already follows the edit.
+    it('a revert to the first banks gives the first answer, recomputed', () => {
+      const { bytes, cache } = edited()
+      const before = cache.banksFor(bytes)
+      expect(drawnBy(mapSprites(cache, bytes, 'x.sfc', 0x104))).toBeUndefined()
+      expect(reason(mapSpriteFrames(cache, bytes, 'x.sfc', 0x104, 1))).not.toBe('ridesWith')
+      const edit = mapSprites(cache, bytes, 'x.sfc', 0x104)
+      cache.useBanks(bytes, banks(0x0d))
+      expect(cache.banksFor(bytes)).not.toBe(before)
+      const reverted = mapSprites(cache, bytes, 'x.sfc', 0x104)
+      expect(reverted).not.toBe(edit)
+      expect(drawnBy(reverted)).toBe(0)
+      expect(reason(mapSpriteFrames(cache, bytes, 'x.sfc', 0x104, 1))).toBe('ridesWith')
+    })
+
+    // A reply computed while no banks were set yet (banksFor undefined) is dropped when the first banks arrive.
+    it('a reply computed before any banks, then the first banks arrive: the reply follows them', () => {
+      const { bytes, cache } = banked()
+      expect(cache.banksFor(bytes)).toBeUndefined()
+      expect(drawnBy(mapSprites(cache, bytes, 'x.sfc', 0x104))).toBe(0)
+      expect(reason(mapSpriteFrames(cache, bytes, 'x.sfc', 0x104, 1))).toBe('ridesWith')
+      cache.useBanks(bytes, banks(0x2d))
+      expect(drawnBy(mapSprites(cache, bytes, 'x.sfc', 0x104))).toBeUndefined()
+      expect(reason(mapSpriteFrames(cache, bytes, 'x.sfc', 0x104, 1))).not.toBe('ridesWith')
+    })
+
+    // The planted defect: a reply cache blind to the banks (banksFor pinned to the first banks) answers from before
+    // the edit, which is what the two cases above would see, so they can go red.
+    it('planted: a reply cache that ignores the banks keeps the old answer', () => {
+      const { bytes, cache } = banked()
+      cache.useBanks(bytes, banks(0x0d))
+      const first = cache.banksFor(bytes)
+      vi.spyOn(cache, 'banksFor').mockReturnValue(first)
+      expect(drawnBy(mapSprites(cache, bytes, 'x.sfc', 0x104))).toBe(0)
+      cache.useBanks(bytes, banks(0x2d))
+      expect(drawnBy(mapSprites(cache, bytes, 'x.sfc', 0x104))).toBe(0)
+      expect(reason(mapSpriteFrames(cache, bytes, 'x.sfc', 0x104, 1))).toBe('ridesWith')
+    })
+
+    it('unchanged banks keep the reply: nothing is recomputed', () => {
+      const { bytes, cache, builds } = banked()
+      cache.useBanks(bytes, banks(0x0d))
+      const first = mapSprites(cache, bytes, 'x.sfc', 0x104)
+      cache.useBanks(bytes, banks(0x0d))
+      ran.length = 0
+      expect(mapSprites(cache, bytes, 'x.sfc', 0x104)).toBe(first)
+      expect(mapSpriteFrames(cache, bytes, 'x.sfc', 0x104, 1)).toMatchObject({
+        reason: 'ridesWith',
+      })
+      expect(ran.filter(id => id !== QUIET)).toEqual([])
+      expect(builds()).toBe(1)
+    })
   })
 })

@@ -133,6 +133,7 @@ import type {
 } from '../common/project-protocol'
 import { RIDES_WITH_REASON } from '../common/project-protocol'
 import { screenTiles, unreadable, type L1ModelCache } from './map-screen'
+import type { DataBanks } from '../../../../src/rom/DataBanks'
 
 const TILE = 16
 const NO_FLAGS: SwitchFlagsDto = { yellow: false, green: false, red: false, blue: false }
@@ -1292,14 +1293,18 @@ export function spriteLayer(
   }
 }
 
-/**
- * Replies per working-copy bytes and map: running every sprite's 64
- * passes takes a moment, and the working copy hands out new bytes after each
- * edit, so nothing here needs invalidating.
- */
 /** Replies kept per working-copy bytes: each holds every sprite's bitmap, so a whole ROM's maps are not. */
 const REPLIES_PER_BYTES = 8
-const replies = new WeakMap<Uint8Array, Map<number, ReturnType<typeof compute>>>()
+
+/**
+ * Replies per working-copy bytes and map: running every sprite's 64 passes takes a moment. A ROM edit, undo or redo
+ * hands out new bytes, but a hand edit to the project's data banks keeps the same array and only drops its models
+ * (L1ModelCache.useBanks), so the replies are kept with the banks they were computed under and dropped when those change.
+ */
+const replies = new WeakMap<
+  Uint8Array,
+  { banks: DataBanks | undefined; byMap: Map<number, ReturnType<typeof compute>> }
+>()
 
 /** A map's sprites from the working copy's bytes, over the same model as its screens. */
 export function mapSprites(
@@ -1308,8 +1313,10 @@ export function mapSprites(
   romPath: string,
   index: number,
 ): ReturnType<typeof compute> {
-  let byMap = replies.get(bytes)
-  if (!byMap) replies.set(bytes, (byMap = new Map()))
+  const banks = cache.banksFor(bytes)
+  let kept = replies.get(bytes)
+  if (!kept || kept.banks !== banks) replies.set(bytes, (kept = { banks, byMap: new Map() }))
+  const { byMap } = kept
   let r = byMap.get(index)
   if (r) {
     // LRU: a hit moves the map to the newest end.
@@ -1532,6 +1539,21 @@ export function drawnByParent(
   return drawSprites(stream, model, draw, undefined, routedFor(rom)).find(d => d.index === spriteIndex) // prettier-ignore
 }
 
+/**
+ * One sprite as the map view drew it, from `mapSprites`' reply for these bytes (#1443): a hit runs nothing, and an edit,
+ * undo, redo or project switch hands out new bytes, so it never answers for the old ones. Undefined when the map is unavailable.
+ */
+function mapPicture(
+  cache: L1ModelCache,
+  bytes: Uint8Array,
+  romPath: string,
+  index: number,
+  spriteIndex: number,
+): MapSpriteDto | undefined {
+  const r = mapSprites(cache, bytes, romPath, index)
+  return r.status === 'ok' ? r.sprites.find(d => d.index === spriteIndex) : undefined
+}
+
 /** One sprite of a map as frames: the same seed, camera and drawer the map view used, run again for this sprite alone. */
 export function mapSpriteFrames(
   cache: L1ModelCache,
@@ -1561,7 +1583,8 @@ export function mapSpriteFrames(
     const withUploads = { ...model, playerGraphics: () => readMarioGraphics(rom.rom) }
     const frames = framesOf(frameRun(rom.rom, index, model, base, s, stream), s, withUploads, dynamicOf(rom.rom)) // prettier-ignore
     // Drawn by its parent on the map (the $9B a $9C carries): its tiles are the parent's, so say that, not "drew no tile".
-    const dto = frames.frames.length ? undefined : drawnByParent(rom.rom, stream, model, interpDrawer(rom.rom, index, model, undefined, () => base, undefined, undefined, undefined, stream), s.index) // prettier-ignore
+    // The map's reply, kept per working-copy bytes, already says so (#1443); only a reply whose compute threw runs them here.
+    const dto = frames.frames.length ? undefined : (mapPicture(cache, bytes, romPath, index, s.index) ?? drawnByParent(rom.rom, stream, model, interpDrawer(rom.rom, index, model, undefined, () => base, undefined, undefined, undefined, stream), s.index)) // prettier-ignore
     return framesAnswer(frames, dto)
   } catch (err) {
     return { status: 'unavailable', reason: (err as Error).message }
