@@ -53,7 +53,7 @@ describe('the return probe shares one step budget (#1438)', () => {
     ['18 levels, every level branching', 18, 18],
     ['64 levels, the top 16 branching', 64, 16],
   ])('%s: total steps stay within one budget', (_name, depth, branching) => {
-    const r = probe(chain(depth, branching)); 
+    const r = probe(chain(depth, branching))
     expect(r.probeSteps).toBeLessThanOrEqual(DEFAULT_PROBE_BUDGET)
   })
 
@@ -110,6 +110,8 @@ describe('call order does not change what the walk reaches (#1439)', () => {
     rom.writeAt(A, [...jsr(R), ...RTS])
     rom.writeAt(R, [...jsr(S), ...RTS])
     rom.writeAt(S, [...jsr(TARGET), ...RTS])
+    // The probe walks into the watched routine too, so it must come back.
+    rom.writeAt(TARGET, RTS)
     return rom
   }
   const reached = (rom: RomFile) => [

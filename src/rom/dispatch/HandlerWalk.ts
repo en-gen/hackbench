@@ -447,8 +447,14 @@ export function walkHandler(rom: RomFile, entry: number, opts: WalkOptions): Wal
     totalSteps: 0,
   }
   // Keyed on address AND flag state: the same bytes decoded under a
-  // different M/X are a different instruction stream.
-  const visited = new Set<number>()
+  // different M/X are a different instruction stream. Valued by the
+  // shallowest call depth that decoded it: a state first reached at the
+  // depth limit has its calls cut, so a shallower arrival must walk it again
+  // or the answer would depend on which call came first (#1439).
+  const visited = new Map<number, number>()
+  // A re-walk at a shallower depth meets sites already reported once.
+  const branchSeen = new Set<number>()
+  const storeSeen = new Set<number>()
   const pending: Array<[number, boolean, boolean, number]> = []
   let decoded = 0
 
@@ -464,8 +470,9 @@ export function walkHandler(rom: RomFile, entry: number, opts: WalkOptions): Wal
       }
       if (blocked.has(fold(addr))) return
       const key = stateKey(addr, m, x)
-      if (visited.has(key)) return
-      visited.add(key)
+      const seenAt = visited.get(key)
+      if (seenAt !== undefined && seenAt <= depth) return
+      visited.set(key, depth)
 
       const d = decode(rom, addr, m, x)
       if (!d) {
@@ -511,7 +518,10 @@ export function walkHandler(rom: RomFile, entry: number, opts: WalkOptions): Wal
 
       if (CONDITIONAL_BRANCHES.includes(op)) {
         const taken = bank | ((addr + 2 + signed8(bytes[1])) & 0xffff)
-        branches.push({ at: addr, notTakenAt: addr + 2, takenAt: taken, accumulator: acc })
+        if (!branchSeen.has(addr)) {
+          branchSeen.add(addr)
+          branches.push({ at: addr, notTakenAt: addr + 2, takenAt: taken, accumulator: acc })
+        }
         // A cheap early-out only: `path` re-checks `blocked` on entry, so
         // dropping this line, or its `fold`, changes nothing a test can
         // see. Both mutations were planted and both survived.
@@ -533,7 +543,14 @@ export function walkHandler(rom: RomFile, entry: number, opts: WalkOptions): Wal
 
       if (op === OP_STA_ABS || op === OP_STA_ABS_X || op === OP_STA_ABS_Y) {
         const target = bytes[1] | (bytes[2] << 8)
-        if (target >= 0x0200 && target < 0x0400 && (target & 3) === 2 && acc.kind !== 'unknown') {
+        if (
+          target >= 0x0200 &&
+          target < 0x0400 &&
+          (target & 3) === 2 &&
+          acc.kind !== 'unknown' &&
+          !storeSeen.has(addr)
+        ) {
+          storeSeen.add(addr)
           tileStores.push({ at: addr, target, source: acc })
         }
       }
@@ -587,7 +604,14 @@ export function walkHandler(rom: RomFile, entry: number, opts: WalkOptions): Wal
     path(a, m, x, d)
   }
 
-  return { reached, branches, tileStores, stops, instructionsDecoded: decoded, probeSteps: probeCtx.totalSteps }
+  return {
+    reached,
+    branches,
+    tileStores,
+    stops,
+    instructionsDecoded: decoded,
+    probeSteps: probeCtx.totalSteps,
+  }
 }
 
 /**
