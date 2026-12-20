@@ -21,7 +21,7 @@ describe.skipIf(!hasRom(VANILLA))('interpret vs the ports on filled grids, vanil
 
   beforeAll(() => {
     const rom = freshRom(VANILLA)
-    blank = sweep(rom)
+    blank = sweep(rom, { cells: true })
     runs = FILLS.flatMap(f => sweepFilled(rom, blank, f))
     t = tally(runs, caseName, KNOWN_FILLED, [])
   }, 1_800_000)

@@ -76,6 +76,8 @@ export interface DiffRun {
    * already differ in the blank run of the same case (#1445).
    */
   diffCells?: number[]
+  /** The [port, interpreter] tiles of each `diffCells` cell, in the same order. */
+  diffTiles?: [number, number][]
   /**
    * Filled runs only: every new cell has equal low bytes, the port's page is 0
    * and the interpreter's is the page the fill put there, so the port wrote a
@@ -245,11 +247,26 @@ export function compareRun(port: TileGrid, mine: TileGrid) {
 export interface Rig {
   port: ReturnType<typeof recordedGrid>
   mine: ReturnType<typeof recordedGrid>
+  /**
+   * Record each differing run's cells and tiles (#1445). Only the runs that
+   * use them pay for the whole-grid scan: blank runs a fill will re-run, and
+   * the wide columns. The blank corpus test leaves it off.
+   */
+  cells?: boolean
 }
-export const newRig = (): Rig => ({
+export const newRig = (cells = false): Rig => ({
   port: recordedGrid(GRID_SCREENS),
   mine: recordedGrid(GRID_SCREENS),
+  ...(cells && { cells }),
 })
+
+/** The [port, interpreter] tile of each cell, unwritten cells reading as `blank`. */
+const tilesAt = (rig: Rig, cells: number[], blank: (row: number, col: number) => number) =>
+  cells.map(k => {
+    const [row, col] = [Math.floor(k / 0x10000), k % 0x10000]
+    const want = blank(row, col)
+    return [rig.port.raw[row]?.[col] ?? want, rig.mine.raw[row]?.[col] ?? want] as [number, number]
+  })
 
 /**
  * One case's verdict, filled into `run`. `expand` draws the port's version of
@@ -290,20 +307,22 @@ export function stepCase(
   // Before the reset below: the record still holds this case's port output.
   if (run.differs || run.writtenDiffers) run.portDigest = portDigestOf(rig.port.written)
   // Per cell, so a filled run of the same case can tell new differences from these (#1445).
-  if (run.differs || run.writtenDiffers)
+  if (rig.cells && (run.differs || run.writtenDiffers)) {
     run.diffCells = [
       ...new Set([
         ...diffCellsOf(rig.port.raw, rig.mine.raw),
         ...writtenDiffCells(rig.port.written, rig.mine.written),
       ]),
     ].sort((a, b) => a - b)
+    run.diffTiles = tilesAt(rig, run.diffCells, () => TILE_EMPTY)
+  }
   if (run.differs || r.writes.length > 0 || rig.port.written.size > 0) {
     rig.port = recordedGrid(GRID_SCREENS)
     rig.mine = recordedGrid(GRID_SCREENS)
   }
 }
 
-type Case = [Kind, number, number, number]
+export type Case = [Kind, number, number, number]
 
 const interpretAt = (
   rom: RomFile,
@@ -371,7 +390,8 @@ function blankCase(rom: RomFile, rig: Rig, c: Case, col: number, rows: readonly 
   return run
 }
 
-export function sweep(rom: RomFile): DiffRun[] {
+/** `cells`: record per-cell differences, which only a run to be re-run on a fill needs. */
+export function sweep(rom: RomFile, { cells = false }: { cells?: boolean } = {}): DiffRun[] {
   const cases: Case[] = []
   for (const ts of dispatcherTilesets(rom))
     for (let o = 1; o <= STANDARD_HANDLER_COUNT; o++)
@@ -379,7 +399,7 @@ export function sweep(rom: RomFile): DiffRun[] {
   for (let e = 0; e < EXTENDED_DISPATCH_COUNT; e++) cases.push(['extended', 0, e, e])
 
   const runs: DiffRun[] = []
-  const rig = newRig()
+  const rig = newRig(cells)
   for (const { col, rows } of PLACEMENTS)
     for (const c of cases) runs.push(blankCase(rom, rig, c, col, rows))
   return runs
@@ -400,7 +420,7 @@ const WIDE_ROWS = PLACEMENTS[0].rows
 
 /** The WIDE_PLACEMENTS cases on the blank grid, in the order listed. */
 export function sweepWide(rom: RomFile): DiffRun[] {
-  const rig = newRig()
+  const rig = newRig(true)
   return WIDE_PLACEMENTS.flatMap(({ obj, cols }) =>
     cols.map(col => blankCase(rom, rig, ['extended', 0, obj, obj], col, WIDE_ROWS)),
   )
@@ -470,6 +490,7 @@ export function stepFilled(
   run.writtenDiffers = false
   if (run.differs) {
     run.diffCells = fresh
+    run.diffTiles = tilesAt(rig, fresh, (row, col) => fillTile(rig.fill, row, col))
     run.pageOverwritten = pageOverwritten
     run.portDigest = portDigestOf(rig.port.written)
   }
@@ -491,23 +512,40 @@ export function stepFilled(
  * there. A case that newly refuses keeps its refusal, unpinned, so the tally
  * reports it.
  */
-export function sweepFilled(rom: RomFile, blank: readonly DiffRun[], fill: Fill): DiffRun[] {
+/** How sweepFilled runs one case: the ROM by default, a stub in the synthetic tests. */
+export interface CaseDriver {
+  interpret: (
+    c: Case,
+    x: number,
+    y: number,
+    seed: (addr: number) => number | undefined,
+  ) => InterpretResult
+  expand: (grid: TileGrid, c: Case, x: number, y: number) => void
+}
+export const romDriver = (rom: RomFile): CaseDriver => ({
+  interpret: (c, x, y, seed) => interpretAt(rom, c, x, y, seed),
+  expand: (grid, c, x, y) => expandObject(grid, objectOf(c, x, y), rom, c[1]),
+})
+
+export function sweepFilled(
+  rom: RomFile | null,
+  blank: readonly DiffRun[],
+  fill: Fill,
+  driver: CaseDriver = romDriver(rom!),
+): DiffRun[] {
   const rig = newFilledRig(fill)
   const seed = seedFromGrid(filledGrid(fill).raw)
   const runs: DiffRun[] = []
   for (const b of blank) {
     if (b.refusal !== null) continue
+    // Without the blank run's cells every old difference would read as new.
+    if ((b.differs || b.writtenDiffers) && !b.diffCells)
+      throw new Error(`${caseName(b)}: blank run has no diffCells; sweep with { cells: true }`)
     const c: Case = [b.kind, b.tileset, b.obj, b.size]
     const x = SCREEN * 16 + b.col
-    const r = interpretAt(rom, c, x, b.row, seed)
+    const r = driver.interpret(c, x, b.row, seed)
     const run = runOf(c, b.col, b.row, b.fits, r)
-    stepFilled(
-      rig,
-      run,
-      r,
-      grid => expandObject(grid, objectOf(c, x, b.row), rom, b.tileset),
-      b.diffCells,
-    )
+    stepFilled(rig, run, r, grid => driver.expand(grid, c, x, b.row), b.diffCells)
     runs.push(run)
   }
   return runs
