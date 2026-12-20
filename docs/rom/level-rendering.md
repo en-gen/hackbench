@@ -287,13 +287,31 @@ largest completed run needs 99,776 steps (CODE_0DBADC) and 13,470 writes
 **Differential.** `test/suite/unit/L1Interpret.corpus.test.ts` runs every
 object, size and tileset dispatcher on vanilla against the ports, at columns
 0, 3 and 15 of screen 5, each on a row where the object fits (moving it down a
-row moves every write down a row). Each known disagreement is allow-listed by
+row moves every write down a row), on a blank grid. Each known disagreement is allow-listed by
 routine (`test/suite/support/l1AllowList.ts`) with an issue number or the
 quirk it is, plus the exact number of cases it absorbs and a digest of the
 interpreter's output, so an entry cannot quietly widen. A row flagged
 `offScreenOnly` (#453, only the #300 row today) absorbs only differences off
 the object's own screen; the port's own output is otherwise not pinned by the
 digest (follow-up #751).
+
+That sweep draws on a blank grid, at three columns only, so it cannot see a
+port that overwrites part of a tile already there, or drift at other columns
+(#1445). Two more runs cover that. The same test file runs a few extended
+objects at the columns with known drift (`$80` and `$84` at column 8, `$49` at
+columns 10 to 14, `$90` at column 14; `WIDE_PLACEMENTS`, allow-list
+`KNOWN_WIDE`). `L1Interpret.filled.nightly.test.ts` runs every case again on
+two filled grids, a page 1 fill and a seeded random fill of page 0 and page 1
+tiles, with both sides starting on the same tiles. A difference counts there
+only when its cell does not already differ in the blank run of the same case,
+so the blank rows keep their meaning. Each filled row names the page-byte
+cause and the cells it covers (`KNOWN_FILLED`, #1107). Vanilla, one machine,
+2026-12-20: the wide runs differ on 8 of 8 blank cases (all drift) and add
+nothing on the fills. The filled runs add 2,846 cases on the page 1 fill and
+2,103 on the random fill, all with the port writing page 0 where the game
+writes only the low byte, in `CODE_0DB9C0`, `0DB7AA`, `0DB863`, `0DA7C1` and
+`0DBADC`. The fills hold pages 0 and 1 only, so the lost high page bits of
+`0DBA4C` and `0DDF3A` (#1107) cannot show.
 
 ---
 
