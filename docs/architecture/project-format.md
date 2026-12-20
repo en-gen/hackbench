@@ -146,16 +146,16 @@ looks like a genuine hidden one. Moving it back by hand would bring back stale
 history. To tell: compare its layer ids with those in `ops/` and `ops/redo/`;
 if all of them appear there, it is stale and can be deleted.
 
-A redo copy found next to an applied layer with the same id is the same layer
-when its PARSED content equals the applied file's (the JSON values, so line
-endings, a BOM, key order and trailing whitespace do not matter); only then is
-it deleted. "Parsed equal" means values the JSON parser reads identically, so `1` and
-`1.0` are the same layer. A comparison that throws (a pathologically nested pair
-overflowing the stack) counts as not the same. A redo file that is not JSON has
-no id: it stays in `ops/redo/` and is offered as an unreadable redo (an edit
-sets the redo folder aside and drops it). Only valid JSON with the id of an
-applied layer that fails validation or differs from every applied copy is never
-deleted and never offered as a redo: it is
+A redo copy that shares an applied layer's id is deleted only when it is the
+same layer: its PARSED content equals the applied file's (the JSON values, so
+line endings, a BOM, key order and trailing whitespace do not matter, and `1`
+and `1.0` are the same). Otherwise it is never deleted and never offered as a
+redo. A comparison that throws (a pathologically nested pair overflowing the
+stack) counts as not the same. Ordinary redo layers whose ids are not applied
+are untouched. `dropRedoDuplicates` compares parsed JSON and does not validate.
+A redo file with no usable string id (not JSON, an array, or an object without
+an id) stays in `ops/redo/` and is offered as an unreadable redo (an edit sets
+the redo folder aside and drops it). A copy that is not the same is
 moved by one rename into its own `ops/redo.kept.<name>-<pid>-<time>` folder
 (created exclusively, so an earlier kept copy is never replaced). An empty
 `redo.kept.*` folder left by a crash between the mkdir and the rename is

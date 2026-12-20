@@ -831,12 +831,27 @@ describe('OpsStore redo area', () => {
       }
     })
 
-    // Cannot be red on the real code: the mutant that drops the key-count check in sameJson
-    // makes an applied-subset-of-redo pair compare equal.
+    // Red only under the mutant that drops the key-count check in sameJson: it makes an
+    // applied-subset-of-redo pair compare equal.
     it('keeps a redo copy that is a strict superset of the applied layer', () => {
       appendLayer(tmp, layer('A'))
       const file = putRedo(JSON.stringify({ ...layer('A'), kind: 'ops', chars: [] }))
       expect([...dropRedoDuplicates(tmp, new Set(['A']))]).toEqual(['A'])
+      expect(fs.existsSync(file)).toBe(false)
+      expect(keptDirs()).toHaveLength(1)
+    })
+
+    // Reverse direction: the applied layer has the extra key and the redo copy lacks it. Red
+    // only under the mutant that drops the key-count check and swaps the arguments.
+    it('keeps a redo copy that is a strict subset of the applied layer', () => {
+      appendLayer(tmp, layer('A'))
+      const applied = path.join(tmp, OPS_DIR, '0000.json')
+      const l = layer('A')
+      const ops = 'ops' in l ? l.ops : []
+      fs.writeFileSync(applied, JSON.stringify({ id: 'A', label: l.label, ops, extra: 1 }))
+      const file = putRedo(JSON.stringify({ id: 'A', label: l.label, ops }))
+      expect([...dropRedoDuplicates(tmp, new Set(['A']))]).toEqual(['A'])
+      expect(fs.existsSync(applied)).toBe(true)
       expect(fs.existsSync(file)).toBe(false)
       expect(keptDirs()).toHaveLength(1)
     })
@@ -867,6 +882,8 @@ describe('OpsStore redo area', () => {
     })
 
     it('treats a comparison that throws on pathological nesting as not the same: kept, nothing deleted', () => {
+      // Depends on the default V8 stack limit: the depth far exceeds what any realistic
+      // --stack-size would survive, so the recursive comparison overflows and throws.
       appendLayer(tmp, layer('A'))
       const depth = 200_000
       const deep = '['.repeat(depth) + ']'.repeat(depth)
