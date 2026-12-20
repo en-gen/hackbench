@@ -330,8 +330,8 @@ const DEAD_PREFIX = 'redo.dead.'
 const NAME_SAFE_ID = /^[A-Za-z0-9_.-]+$/
 /** `<layerId>-<pid>-<time>`; the id is greedy, so a UUID with hyphens parses whole. */
 const ASIDE_TAIL = '([A-Za-z0-9_.-]+)-(\\d+)-([0-9a-z]{7,})'
-const ASIDE_NAME = new RegExp(`^${ASIDE_PREFIX.replace(/\./g, '\\.')}${ASIDE_TAIL}$`)
-const DEAD_NAME = new RegExp(`^${DEAD_PREFIX.replace(/\./g, '\\.')}${ASIDE_TAIL}$`)
+const ASIDE_NAME = new RegExp(`^redo\\.gone\\.${ASIDE_TAIL}$`)
+const DEAD_NAME = new RegExp(`^redo\\.dead\\.${ASIDE_TAIL}$`)
 /** Exactly what stageLayer generates: `NNNN.json.<pid>.tmp`. */
 const STAGED_TMP = /^\d+\.json\.(\d+)\.tmp$/
 
