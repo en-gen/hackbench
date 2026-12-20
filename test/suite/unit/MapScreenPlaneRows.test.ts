@@ -2,7 +2,7 @@
  * #1444: `drawPlanes` draws each 8-pixel run of a plane once, from the last row to write it, instead of
  * drawing every row and copy over the ones before. The old loop is kept verbatim in
  * support/drawPlanesOld.ts; every case here compares the two byte for byte, null planes included.
- * Synthetic cases need no ROM; the $0F7 row count skips without one. The every-map sweep is
+ * A one-pixel sweep covers each of a cell's 32 ink bits. Synthetic cases need no ROM; the $0F7 row count skips without one. The every-map sweep is
  * MapScreenPlaneRows.nightly.test.ts.
  */
 import { describe, expect, it } from 'vitest'
@@ -57,7 +57,8 @@ function randomGrid(
   }
 }
 
-const PERIODS = [Infinity, 512, 64, 40, 16]
+// Below 16 a row's own copies overlap, so the order copies are claimed in shows.
+const PERIODS = [Infinity, 512, 64, 40, 16, 8, 5, 1]
 const DYS = [0, 7, -5, 16, 200, -300, 511, 1000]
 
 interface Case {
@@ -95,11 +96,33 @@ function* cases(): Generator<Case> {
     for (const period of PERIODS)
       for (const dy of DYS)
         for (let n = 0; n < 3; n++) {
-          const rows = [1, 5, 40, 100][Math.floor(r() * 4)]!
+          // A period under 16 puts height / period copies of every row on screen: few rows keep it fast.
+          const rows = (period < 16 ? [1, 2, 3, 5] : [1, 5, 40, 100])[Math.floor(r() * 4)]!
           const holes = [0, 0.3, 0.9][Math.floor(r() * 3)]!
           const cellAt = randomGrid(r, rows, isVertical ? 32 : 64, holes, r() < 0.3)
           yield { isVertical, screen: [0, 1, 3][Math.floor(r() * 3)]!, rows, dy, period, cellAt }
         }
+}
+
+/** Which quadrants (tl, tr, bl, br) are high priority: each pattern routes a run to a different plane. */
+const PRIORITY_PATTERNS = {
+  allLow: [false, false, false, false],
+  allHigh: [true, true, true, true],
+  topRightHigh: [false, true, false, false],
+  mixed: [true, false, false, true],
+}
+
+/** A cell clear but for one opaque pixel at (px, py), so each of its 32 ink bits is tested alone. */
+function onePixel(px: number, py: number, highs: boolean[]): Cell {
+  const rgba = new Uint8ClampedArray(1024)
+  rgba.set([9, px, py, 255], (py * 16 + px) * 4)
+  return {
+    rgba,
+    owner: tile(
+      9,
+      highs.map(h => sub(1, 0, h)),
+    ),
+  }
 }
 
 const run = (draw: Draw, c: Case) => draw(c.isVertical, c.screen, c.rows, { dy: c.dy, period: c.period }, c.cellAt) // prettier-ignore
@@ -171,7 +194,7 @@ describe('drawPlanes against the old loop (synthetic, #1444)', () => {
     'matches byte for byte over vertical, period, dy, rows and undefined cells',
     { timeout: 120_000 },
     () => {
-      expect(firstDifference(drawPlanes)).toEqual({ differs: null, compared: 3 + 2 * 5 * 8 * 3 })
+      expect(firstDifference(drawPlanes)).toEqual({ differs: null, compared: 3 + 2 * 8 * 8 * 3 }) // prettier-ignore
     },
   )
 
@@ -199,6 +222,34 @@ describe('drawPlanes against the old loop (synthetic, #1444)', () => {
   it('a row in one plane does not hide a row under it in the other', () => {
     const [lo, hi] = run(drawPlanes, BUILT.crossPlane)
     expect([lo![0], hi![0]]).toEqual([2, 1])
+  })
+
+  it('matches the old loop with one opaque pixel at each of 256 spots, 4 priority patterns', () => {
+    let compared = 0
+    const differs: string[] = []
+    for (const [name, highs] of Object.entries(PRIORITY_PATTERNS))
+      for (let p = 0; p < 256; p++) {
+        const cell = onePixel(p % 16, p >> 4, highs)
+        const at: CellAt = (x, y) => (x === 0 && y === 0 ? cell : undefined)
+        compared++
+        if (
+          !same(drawPlanesOld(false, 0, 1, { dy: 0 }, at), drawPlanes(false, 0, 1, { dy: 0 }, at))
+        )
+          differs.push(`${name} (${p % 16},${p >> 4})`)
+      }
+    expect({ differs, compared }).toEqual({ differs: [], compared: 1024 })
+  })
+
+  it('the last run of a cell counts as ink: only pixel (15,15) opaque, all low', () => {
+    const cell = onePixel(15, 15, PRIORITY_PATTERNS.allLow)
+    const [lo, hi] = drawPlanes(false, 0, 1, { dy: 0 }, (x, y) => (x === 0 && y === 0 ? cell : undefined)) // prettier-ignore
+    expect([lo === null, hi === null]).toEqual([false, true])
+  })
+
+  it('a right-half run reads its own ink bit: only pixel (12,0) opaque, top right high', () => {
+    const cell = onePixel(12, 0, PRIORITY_PATTERNS.topRightHigh)
+    const [lo, hi] = drawPlanes(false, 0, 1, { dy: 0 }, (x, y) => (x === 0 && y === 0 ? cell : undefined)) // prettier-ignore
+    expect([lo === null, hi === null]).toEqual([true, false])
   })
 
   it('counts only the row copies that wrote a run', () => {
