@@ -202,6 +202,31 @@ describe('driftShaped', () => {
     delete noTiles.diffTiles
     expect(driftShaped(noTiles)).toBe(false)
   })
+  it('refuses a broken swap at every pair and on both sides', () => {
+    const [width, col] = [6, 10]
+    const first = SCREEN * 16 + col
+    // [what is planted, which cell of the pair, which side: 0 port, 1 game]
+    const plants: [string, 'block' | 'shifted', 0 | 1][] = [
+      ['wrong port tile at the block cell', 'block', 0],
+      ['game write at the block cell', 'block', 1],
+      ['extra port tile at the shifted cell', 'shifted', 0],
+      ['wrong game tile at the shifted cell', 'shifted', 1],
+    ]
+    let tried = 0
+    for (let k = 1; k <= 3; k++)
+      for (let i = 0; i < width; i++)
+        for (const [what, cell, side] of plants) {
+          const r = drifted(0x0deabf, 0x49, col, width)
+          const target = at(2 + k, first + i + (cell === 'shifted' ? 16 * k : 0))
+          const j = r.diffCells!.indexOf(target)
+          r.diffTiles![j][side] = 0x77
+          const label = `${what}, row ${2 + k}, pair ${i}`
+          expect(driftShaped(r), label).toBe(false)
+          expect(notAbsorbed(tally([r], name, KNOWN_WIDE, []).unexpected), label).toHaveLength(1)
+          tried++
+        }
+    expect(tried).toBe(3 * width * plants.length)
+  })
 })
 
 /** The three new column groups and a drifted run for each column in them. */

@@ -126,10 +126,12 @@ export const KNOWN_DISAGREEMENTS: Known[] = [
  * The drift shape, read off the differing cells: on each row below the start
  * row, the cells split into a block and the same block (row - start) screens
  * right. That is the port's row where the object was placed and the game's row
- * after every earlier row moved it one screen on (DRIFT). It is a copy, not
- * only a shape: each tile the port drew in the block is the tile the game drew
- * at the shifted cell. Any other cell, a different shift or tile, or a
- * difference on the start row breaks it.
+ * after every earlier row moved it one screen on (DRIFT). The tiles are
+ * checked as a swap, both ways round: the port's tile at each block cell is
+ * the game's tile at its shifted cell, and the game's tile at the block cell
+ * is the port's tile at the shifted cell. It does not check which tiles those
+ * are (the digests pin them). Any other cell, a different shift, a tile that
+ * breaks the swap, or a difference on the start row fails it.
  */
 export function driftShaped(r: DiffRun): boolean {
   const cells = r.diffCells ?? []
@@ -146,8 +148,8 @@ export function driftShaped(r: DiffRun): boolean {
     if (shift <= 0 || !Number.isInteger(half)) return false
     const sorted = [...cs].sort((a, b) => a[0] - b[0])
     for (let i = 0; i < half; i++) {
-      const [[col, port], [moved, , game]] = [sorted[i], sorted[i + half]]
-      if (moved !== col + shift || port !== game) return false
+      const [[col, port, gameAtBlock], [moved, portAtShift, game]] = [sorted[i], sorted[i + half]]
+      if (moved !== col + shift || port !== game || gameAtBlock !== portAtShift) return false
     }
   }
   return true
