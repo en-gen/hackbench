@@ -48,7 +48,8 @@ export class PaletteServiceImpl implements PaletteService {
     newHex: string,
   ): Promise<SetColorResult> {
     const r = this.workingRoms.setWord(manifestPath, { romAddr, oldHex, newHex })
-    if (r.status !== 'ok') return r
+    // 'unchanged' (the color already held, #1441) added no layer; the grid as it stands is the answer.
+    if (r.status !== 'ok' && r.status !== 'unchanged') return r
     return this.currentPalettes(manifestPath)
   }
 

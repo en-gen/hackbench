@@ -214,6 +214,22 @@ export class WorkingRom {
   }
 
   /**
+   * Whether `append(layer)` would change any byte, decided without changing
+   * anything: no stack, redo, cache or listener moves. Refuses exactly as
+   * `append` does (throws), so a stale layer is never reported as "no change".
+   * The comparison is of the bytes the layer would WRITE (after its mask, or
+   * the gfx re-encode) against the bytes now, so a masked-off difference is no
+   * change and a write that clears a bit is one.
+   */
+  wouldChange(layer: Layer): boolean {
+    const slot = this.layerStack.length
+    const before = this.bytes()
+    const next = this.applyOnTop(layer)
+    this.applied.delete(slot) // applyOnTop recorded it for a layer that is not on the stack
+    return next.length !== before.length || next.some((b, i) => b !== before[i])
+  }
+
+  /**
    * Replace an EMPTY stack with `layers` in one validated pass: what opening
    * a project does. Every gfx run folds once, where appending the layers one
    * by one would fold each layer separately. Throws, leaving the stack

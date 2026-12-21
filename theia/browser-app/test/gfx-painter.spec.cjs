@@ -174,6 +174,25 @@ test('paint, Save, reopen: the pixel reads back, from the canvas and from disk',
   expect(rgba).not.toEqual(before[0])
 })
 
+// #1441: painting the pixel the color it already is saves nothing, and says so.
+test('Save of pixels the ROM already shows adds no layer and says nothing changed', async ({
+  page,
+}) => {
+  const { manifestPath, directory } = await createProject(page, 'NoChange')
+  await openSheet(page, manifestPath)
+  await pickColor(page, [P1])
+  await stroke(page, P1)
+  await page.click('#hb-gfx-save')
+  await expect(page.locator('#hb-gfx-save-message')).toHaveAttribute('data-status', 'ok')
+  expect(opFiles(directory)).toHaveLength(1)
+
+  await stroke(page, P1) // the same color on the same pixel: what the sheet shows already
+  await page.click('#hb-gfx-save')
+  await expect(page.locator('#hb-gfx-save-message')).toHaveAttribute('data-status', 'unchanged')
+  await expect(page.locator('#hb-gfx-save-message')).toContainText('Nothing changed')
+  expect(opFiles(directory), 'no second layer').toHaveLength(1)
+})
+
 test('Save never writes the base ROM', async ({ page }) => {
   const { manifestPath } = await createProject(page, 'BaseHash')
   const hash = sha(ROM)

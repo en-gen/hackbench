@@ -68,6 +68,7 @@ export class GfxServiceImpl implements GfxService {
       return { status: 'unavailable', reason: r.reason }
     }
     if (r.status === 'refused') return r
+    if (r.status === 'unchanged') return { status: 'unchanged' }
     const top = r.working.stack.length - 1
     return { status: 'ok', bytesChanged: r.working.bytesChangedBy(top) }
   }

@@ -166,8 +166,33 @@ and nothing deletes them. To recover a kept copy by hand, rename the file inside
 the folder to the next free number in `ops/redo/` (or `ops/`), keeping a
 different layer id if the project already holds that id.
 
-Known cost: a slow read parses each layer file twice (once to load, once for
-the id check); PR 2 (#1442) removes the second parse.
+A slow read (the stamp moved) reads and parses each layer file once. One
+`LayerReads` carries the content through the sweep's proof, the replay load and
+the duplicate check. A redo copy of an applied layer is deleted only when it
+equals that read AND a fresh parse of the applied file now (parsed only for a
+copy that already equals the read): an applied layer a pull rewrote after the
+read would otherwise leave the copy as the last one of the old content. Any
+other copy goes to `redo.kept.*`. A failed read is as final as a good one
+within one `LayerReads`. A `get` that finds
+the copy differs replays the read it just made instead of reading again.
+
+An edit whose bytes all equal the current ones (after the op's mask, or for a
+gfx layer after the re-encode) is `unchanged`: no layer, nothing staged, no
+redo aside, redo kept (#1441). A stale `old` is still refused first.
+
+After the app's own edit, undo or redo the stored stamp is re-taken from the
+disk (not predicted), and only when the files that moved are exactly the ones
+that write moved (for undo and redo, the file that arrives has the size and
+mtime of the one that left); anything else (a pull landing in the same moment)
+drops the stamp and the next read re-reads. The stamp taken before the write
+must itself pass the test `get` applies, or it is dropped. A stamp of ours is
+trusted while no file's mtime or ctime is later than it, so the next `get`
+costs stats only. The stamp's time comes only from the files the write added or
+moved; every other file must be no newer than the pre-write stamp, so an
+outside rewrite of a layer we did not write, during our write, drops the stamp.
+Residual window: a same-size, mtime-preserving rewrite by another process
+within the same coarse ctime tick as the pre-write stamp or the snapshot
+(microseconds to a few ms; ctime is coarse on Linux).
 
 Evidence scope: unit tests with injected failures (a mocked `fs` throwing at
 chosen calls), temp directories, one machine, Windows. A real power cut, a different

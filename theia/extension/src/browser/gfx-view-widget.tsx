@@ -333,6 +333,15 @@ export class GfxViewWidget
         await this.reload()
         return true
       }
+      if (r.status === 'unchanged') {
+        // Nothing to undo and nothing was written: say so rather than "Saved".
+        this.setStrokes([], [])
+        this.saveMessage = {
+          status: 'unchanged',
+          text: 'Nothing changed: those pixels are already what the ROM shows, so no layer was added.',
+        }
+        return true
+      }
       const overage = r.status === 'refused' ? r.overage : undefined
       this.saveMessage = {
         status: r.status,

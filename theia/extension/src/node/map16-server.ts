@@ -67,7 +67,9 @@ export class Map16ServiceImpl implements Map16Service {
     // cart changed under us between the read above and this write) - not
     // part of SetMap16Result's shape, same as currentSheet's own throw.
     if (result.status === 'unreadable') throw new Error(result.reason)
-    if (result.status !== 'ok') return result
+    // A write of the value already there added no layer (#1441): the reply is
+    // the sheet as it stands, the same as for an edit, and nothing else moved.
+    if (result.status !== 'ok' && result.status !== 'unchanged') return result
     return this.currentSheet(manifestPath, tileset, layer, paletteVariant)
   }
 

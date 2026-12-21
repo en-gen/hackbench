@@ -1190,6 +1190,59 @@ test('selecting a quadrant and clicking a character changes its pixels and only 
   expect(layer.ops[0].mask).toBe(0xffff)
 })
 
+// #1441: setting a field to the value it already has is not an edit. Driven
+// through the service the view calls, and read back from the working copy and
+// the files on disk: a layer added, or a redo future ended, shows in both.
+test('setting a field to its current value after an undo keeps the redo available', async ({
+  page,
+}) => {
+  const project = await loadGfxExplorer(page, path.join(tmp, 'MyHack'))
+  const mp = project.manifestPath
+  const before = await readCommittedTile(page, mp, 0, 'fg', TARGET_TILE_ID)
+  expect(before.status).toBe('ok')
+  const picked = (before.tr.charNum + 1) & 0x3ff
+
+  const setChar = value =>
+    page.evaluate(
+      a =>
+        getSvc('Symbol(Map16Service)').setQuadrantField(
+          a.mp,
+          0,
+          'fg',
+          { bg: 0, fg: 0 },
+          a.tile,
+          'tr',
+          'charNum',
+          a.value,
+        ),
+      { mp, tile: TARGET_TILE_ID, value },
+    )
+  const stack = () => page.evaluate(m => getSvc('Symbol(ProjectService)').editStack(m), mp)
+  const filesIn = sub => {
+    const dir = path.join(tmp, 'MyHack', 'ops', sub)
+    return fs.existsSync(dir) ? fs.readdirSync(dir).sort() : []
+  }
+
+  expect((await setChar(picked)).status).toBe('ok')
+  expect((await page.evaluate(m => getSvc('Symbol(ProjectService)').undo(m), mp)).status).toBe('ok')
+  expect(await stack()).toMatchObject({ canUndo: false, canRedo: true })
+  const applied = filesIn('').filter(f => f.endsWith('.json'))
+  const redo = filesIn('redo')
+  expect(redo).toHaveLength(1)
+
+  // The value the cartridge holds right now, set again.
+  const again = await setChar(before.tr.charNum)
+  expect(again.status).toBe('ok') // the sheet as it stands: the view redraws, nothing is reported as an error
+
+  expect(await stack()).toMatchObject({ canUndo: false, canRedo: true })
+  expect(filesIn('').filter(f => f.endsWith('.json'))).toEqual(applied)
+  expect(filesIn('redo')).toEqual(redo)
+
+  // And the redo it kept still does what it says.
+  expect((await page.evaluate(m => getSvc('Symbol(ProjectService)').redo(m), mp)).status).toBe('ok')
+  expect((await readCommittedTile(page, mp, 0, 'fg', TARGET_TILE_ID)).tr.charNum).toBe(picked)
+})
+
 test('no control anywhere accepts a typed character number', async ({ page }) => {
   await loadGfxExplorer(page, path.join(tmp, 'MyHack'))
   await openMap16(page, 'fg')
