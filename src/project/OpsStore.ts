@@ -307,6 +307,8 @@ export interface OpsStamp {
   applied: string[]
   /** The same for `ops/redo/`. */
   redo: string[]
+  /** Each of those files' own latest mtime or ctime, in ms, keyed `applied:<entry>` or `redo:<entry>`. */
+  times: Map<string, number>
 }
 
 /**
@@ -320,18 +322,24 @@ export interface OpsStamp {
 export function opsStamp(projectDirectory: string): OpsStamp {
   const parts: string[] = []
   const areas: string[][] = []
+  const times = new Map<string, number>()
   let newest = 0
-  for (const dir of [opsDir(projectDirectory), redoDir(projectDirectory)]) {
+  for (const [area, dir] of [
+    ['applied', opsDir(projectDirectory)],
+    ['redo', redoDir(projectDirectory)],
+  ] as const) {
     const entries: string[] = []
     for (const f of layerFiles(dir)) {
       const st = fs.statSync(path.join(dir, f))
-      entries.push(`${f}:${st.size}:${st.mtimeMs}`)
+      const entry = `${f}:${st.size}:${st.mtimeMs}`
+      entries.push(entry)
+      times.set(`${area}:${entry}`, Math.max(st.mtimeMs, st.ctimeMs))
       newest = Math.max(newest, st.mtimeMs, st.ctimeMs)
     }
     parts.push(...entries, '/')
     areas.push(entries)
   }
-  return { key: parts.join('|'), newest, applied: areas[0]!, redo: areas[1]! }
+  return { key: parts.join('|'), newest, applied: areas[0]!, redo: areas[1]!, times }
 }
 
 /** Every persisted layer, oldest (bottom of stack) first. */

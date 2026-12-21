@@ -187,9 +187,12 @@ mtime of the one that left); anything else (a pull landing in the same moment)
 drops the stamp and the next read re-reads. The stamp taken before the write
 must itself pass the test `get` applies, or it is dropped. A stamp of ours is
 trusted while no file's mtime or ctime is later than it, so the next `get`
-costs stats only. Residual window: a same-size, mtime-preserving rewrite by
-another process in the same clock tick as the operation's own `get` (ctime is
-coarse on Linux, a few ms).
+costs stats only. The stamp's time comes only from the files the write added or
+moved; every other file must be no newer than the pre-write stamp, so an
+outside rewrite of a layer we did not write, during our write, drops the stamp.
+Residual window: a same-size, mtime-preserving rewrite by another process
+within the same coarse ctime tick as the pre-write stamp or the snapshot
+(microseconds to a few ms; ctime is coarse on Linux).
 
 Evidence scope: unit tests with injected failures (a mocked `fs` throwing at
 chosen calls), temp directories, one machine, Windows. A real power cut, a different

@@ -776,3 +776,93 @@ describe('#1442 a rewrite right after the content check is picked up', () => {
     expect(word(manifestPath)).toBe(0x7c00)
   })
 })
+
+/** CodeRabbit 3: our own stamp must not vouch for an applied layer we did not write. */
+describe('#1442 an outside rewrite of a layer we did not write, during our write, is picked up', () => {
+  const spinMs = (ms: number): void => {
+    const end = Date.now() + ms
+    while (Date.now() < end) {
+      // wait
+    }
+  }
+  const pinned = new Date('2026-01-01T00:00:00Z')
+  const SAME = (t: string): string => t.replace('"new":"$1000"', '"new":"$7C00"')
+  const BIGGER = (t: string): string => t.replace('"new":"$1000"', '"new":"$7C00" ') + '\n\n'
+  const SECOND = MARIO_RED_ADDR + 2
+  const hex = (n: number): string => '$' + n.toString(16).toUpperCase().padStart(4, '0')
+  const wordAt = (m: string, addr: number): number => {
+    const r = working.get(m)
+    if (r.status !== 'ok') throw new Error(r.status)
+    const off = loromToOffset(addr, r.working.baseBytes().length, false) as number
+    return r.working.bytes()[off] | (r.working.bytes()[off + 1] << 8)
+  }
+  const editSecond = (m: string): string => {
+    const cur = wordAt(m, SECOND)
+    return working.setWord(m, { romAddr: SECOND, oldHex: hex(cur), newHex: hex(cur ^ 1) }).status
+  }
+  /** Two applied layers, the first pinned old enough that a stamp over it is trusted by age. */
+  function twoLayers(): { manifestPath: string; first: string } {
+    const { manifestPath, dir } = makeProject()
+    expect(setRed(manifestPath, '$391F', '$1000').status).toBe('ok')
+    expect(editSecond(manifestPath)).toBe('ok')
+    const first = path.join(dir, 'ops', '0000.json')
+    fs.utimesSync(first, pinned, pinned)
+    spinMs(2500)
+    working.get(manifestPath)
+    return { manifestPath, first }
+  }
+  /** Rewrites `file` (mtime restored) just before the first rename matching `when`. */
+  function rewriteAt(file: string, change: (t: string) => string, when: RegExp): void {
+    let done = false
+    fsLog.hook = (call, target) => {
+      if (done || call !== 'renameSync' || !when.test(target)) return
+      done = true
+      fsLog.hook = null
+      spinMs(30)
+      fs.writeFileSync(file, change(fs.readFileSync(file, 'utf8')))
+      fs.utimesSync(file, pinned, pinned)
+    }
+  }
+  const word = (m: string): number => wordAt(m, MARIO_RED_ADDR)
+
+  it.each([
+    ['same size', SAME],
+    ['different size', BIGGER],
+  ])('edit, first layer rewritten (%s)', (_n, change) => {
+    const { manifestPath, first } = twoLayers()
+    rewriteAt(first, change, /\.tmp$/) // the commit is about to land
+    expect(editSecond(manifestPath)).toBe('ok')
+    fsLog.hook = null
+    expect(word(manifestPath)).toBe(0x7c00)
+  })
+
+  it.each([
+    ['same size', SAME],
+    ['different size', BIGGER],
+  ])('undo, first layer rewritten (%s)', (_n, change) => {
+    const { manifestPath, first } = twoLayers()
+    rewriteAt(first, change, /\/ops\/0001\.json$/) // the move of the top layer
+    expect(working.undo(manifestPath).status).toBe('ok')
+    fsLog.hook = null
+    expect(word(manifestPath)).toBe(0x7c00)
+  })
+
+  it.each([
+    ['same size', SAME],
+    ['different size', BIGGER],
+  ])(
+    'redo, first layer rewritten (%s)',
+    (_n, change) => {
+      const { manifestPath, first } = twoLayers()
+      expect(working.undo(manifestPath).status).toBe('ok')
+      // The undo's own stamp is of ours; wait it out so the redo's before-stamp is trusted by age as well.
+      spinMs(2500)
+      working.get(manifestPath)
+      rewriteAt(first, change, /\/ops\/redo\/0000\.json$/)
+      expect(working.redo(manifestPath).status).toBe('ok')
+      fsLog.hook = null
+      expect(word(manifestPath)).toBe(0x7c00)
+    },
+    15000,
+  )
+})

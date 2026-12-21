@@ -480,8 +480,9 @@ export class WorkingRomRegistry {
    * drops the stamp and the next get() re-reads, as it always did. The stamp
    * before the write must itself pass get()'s trust test (verifiedStamp), so a
    * rewrite since get() that moved only ctime is not vouched for. Residual
-   * window: a same-size, mtime-preserving rewrite by someone else in the same
-   * clock tick as the op's own get() (ctime is coarse, a few ms on Linux).
+   * window: a same-size, mtime-preserving rewrite by another process within the
+   * same coarse ctime tick as the pre-write stamp or the snapshot (microseconds
+   * to a few ms; ctime is coarse on Linux).
    */
   private stampOwnWrite(
     manifestPath: string,
@@ -518,8 +519,23 @@ export class WorkingRomRegistry {
               tail(missing(after.redo, before.redo)[0])
             : tail(missing(before.redo, after.redo)[0]) ===
               tail(missing(after.applied, before.applied)[0])))
-      if (owned && moved && intact)
-        this.stamps.set(manifestPath, { key: after.key, takenAt, own: after.newest })
+      // `own` comes from the files WE wrote or moved (not in the pre-write
+      // snapshot). Every other file must be no newer than that snapshot: an
+      // outside rewrite of one we did not write, landing during our write, has
+      // a later ctime even when its size and mtime are put back, and `own`
+      // would otherwise swallow it.
+      let ours = 0
+      let others = true
+      for (const [file, t] of after.times) {
+        if (before?.times.has(file)) others &&= t <= before.newest
+        else ours = Math.max(ours, t)
+      }
+      if (owned && moved && intact && others)
+        this.stamps.set(manifestPath, {
+          key: after.key,
+          takenAt,
+          own: Math.max(ours, before!.newest),
+        })
       else this.stamps.delete(manifestPath)
     } catch {
       this.stamps.delete(manifestPath)
