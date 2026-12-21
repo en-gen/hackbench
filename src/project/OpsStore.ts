@@ -135,6 +135,23 @@ function pixel(p: { x: number; y: number; value: number }): {
 
 const isInt = (v: unknown): boolean => Number.isInteger(v)
 
+/** A computed value or the error it threw, kept so a repeat call answers the same. */
+type Outcome<T> = { value: T } | { failure: unknown }
+
+function settled<T>(cache: Map<string, Outcome<T>>, key: string, make: () => T): T {
+  let hit = cache.get(key)
+  if (!hit) {
+    try {
+      hit = { value: make() }
+    } catch (failure) {
+      hit = { failure }
+    }
+    cache.set(key, hit)
+  }
+  if ('failure' in hit) throw hit.failure
+  return hit.value
+}
+
 /**
  * One read of the layer files: each file is read and parsed at most once, and
  * everyone who needs its content during that read (the replay, the redo
@@ -145,37 +162,17 @@ const isInt = (v: unknown): boolean => Number.isInteger(v)
  * Make one per open or re-read and drop it afterwards; it is never refreshed.
  */
 export class LayerReads {
-  private readonly texts = new Map<string, { text: string } | { failure: unknown }>()
-  private readonly strict = new Map<string, { value: unknown } | { failure: unknown }>()
+  private readonly texts = new Map<string, Outcome<string>>()
+  private readonly strict = new Map<string, Outcome<unknown>>()
   private readonly objects = new Map<string, Record<string, unknown> | undefined>()
 
   private text(file: string): string {
-    let hit = this.texts.get(file)
-    if (!hit) {
-      try {
-        hit = { text: fs.readFileSync(file, 'utf8') }
-      } catch (failure) {
-        hit = { failure }
-      }
-      this.texts.set(file, hit)
-    }
-    if ('failure' in hit) throw hit.failure
-    return hit.text
+    return settled(this.texts, file, () => fs.readFileSync(file, 'utf8'))
   }
 
   /** The file's JSON exactly as JSON.parse reads it (a BOM is an error); throws as it does. */
   parse(file: string): unknown {
-    let hit = this.strict.get(file)
-    if (!hit) {
-      try {
-        hit = { value: JSON.parse(this.text(file)) as unknown }
-      } catch (failure) {
-        hit = { failure }
-      }
-      this.strict.set(file, hit)
-    }
-    if ('failure' in hit) throw hit.failure
-    return hit.value
+    return settled(this.strict, file, () => JSON.parse(this.text(file)) as unknown)
   }
 
   /** A layer file's parsed JSON (a leading BOM ignored), or undefined when it is not a JSON object. */
