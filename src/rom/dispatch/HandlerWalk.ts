@@ -114,8 +114,9 @@ const SPRITE_NUMBER_DP = 0x9e
 const DEFAULT_CALL_DEPTH = 3
 export const DEFAULT_INSN_BUDGET = 6000
 /** Steps one top-level probe may take, counted across every branch side and
- *  every nested call rather than along one line or per call, each distinct
- *  routine state charged its own steps once. Exhausting it REFUSES. It is
+ *  every nested call rather than along one line or per call, each decided
+ *  (non-provisional) routine state charged its own steps once and each
+ *  provisional state again per re-decision. Exhausting it REFUSES. It is
  *  also the bound on real work per top-level probe (#1438): a remembered
  *  callee's charge is not work, so real steps never exceed it.
  *  Measured peak charge of one top-level probe, 1424-1473 per ROM (7 ROMs x
@@ -346,7 +347,10 @@ interface ProbeCtx {
  * state (cut by a cycle or the depth cap, never memoised) is decoded and
  * charged again each time it is re-decided within the probe; the total is
  * still bounded by `budget`, and a refusal is explicit, so this costs
- * coverage, never a wrong verdict. This covers cost and the
+ * coverage, never a wrong verdict. The first refusal met is kept, so when a
+ * depth refusal precedes budget exhaustion the stop reads `probeDepth`
+ * although the budget ran out; the verdict is still a refusal, never a
+ * return or non-return (known limit, label only). This covers cost and the
  * decided-versus-refused outcome only: a remembered verdict still skips the
  * depth cap, as it did before #1438, so `probeDepth` refusals may depend on
  * how deep the first caller was.

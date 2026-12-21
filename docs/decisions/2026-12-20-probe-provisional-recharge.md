@@ -25,3 +25,28 @@ wording not recorded. 2026-12-20, night shift: option 1. `[PROP]`
 ## Applies to
 
 `src/rom/dispatch/HandlerWalk.ts` (`probeReturns` doc and charge-site comment), and the budget paragraph in `docs/sprites/sprite-gfx-routine-reading.md`.
+
+# Second question: refusal precedence
+
+## Question
+
+CodeRabbit found a wrong stop label: `refusal ??= ...` keeps the first refusal met, so when a branch hits the depth cap before the budget runs out, the stop reads `probeDepth` although the budget was spent. Should budget take precedence?
+
+## Options considered
+
+1. Budget takes precedence over depth at the three refusal sites and in the final selection, with a trigger test and the order fuzz extended.
+2. Accept and document it as a known limit; precedence unchanged.
+
+## Ruling
+
+wording not recorded. 2026-12-20, night shift: option 2. `[PROP]`
+
+## Why
+
+- Label only. The verdict is a refusal either way, never a return or non-return, and a return on any branch still wins.
+- Precedence interacts with the order-independence invariants (a remembered verdict skips the depth cap), so changing it needs a fresh review round.
+- No corpus probe stops at all: zero `probeBudget`, `probeDepth` or `insnBudget` stops on 7 ROMs x 201 ids (one run, one machine).
+
+## Applies to
+
+`src/rom/dispatch/HandlerWalk.ts` (`probeReturns` doc), the "What this does NOT cover" sentence in `docs/sprites/sprite-gfx-routine-reading.md`, and the changelog line.
