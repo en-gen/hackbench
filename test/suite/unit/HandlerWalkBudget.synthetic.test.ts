@@ -311,6 +311,38 @@ describe('a probe costs the same whichever callee was probed first (#1438 review
   })
 })
 
+describe('a provisional state is re-decided and re-charged each time it is reached (#1438 review)', () => {
+  const R = 0x03a100
+  const S = 0x03a200
+
+  // AT = JSR R : RTS.  R = JSR S x calls : RTS.  S = BEQ +0 : JSR S : RTS.
+  // S's self call hits `onStack`, so S's verdict is provisional and never
+  // memoised: every probe of S decodes it again.
+  const run = (calls: number, probeBudget: number) => {
+    const rom = blankRom()
+    rom.writeAt(AT, [...jsr(R), ...RTS])
+    rom.writeAt(R, [...Array.from({ length: calls }, () => jsr(S)).flat(), ...RTS])
+    rom.writeAt(S, [0xf0, 0x00, ...jsr(S), ...RTS])
+    return walkHandler(rom, AT, { watch, probeBudget })
+  }
+
+  it('refuses at a budget below the work done, though the distinct cost is lower', () => {
+    expect(run(2, 6).stops).toContain('probeBudget')
+    expect(run(2, 20).stops).not.toContain('probeBudget')
+    expect(run(2, 20).stops).not.toContain('nonReturningCall')
+  })
+
+  // Hand derivation, n calls. One probe of S is 3 steps (BEQ, JSR S answered
+  // provisionally at no cost, RTS). The walk probes S once for the inline
+  // descent plus once per JSR S in R: 3(n+1). The probe of R is n * (1 JSR +
+  // 3 for S) + 1 RTS = 4n + 1, since S is re-decided on every call. Total
+  // 7n + 4: 18 for n = 2, 60 for n = 8.
+  it('steps grow with the number of calls to the provisional state', () => {
+    expect(run(2, 1000).probeSteps).toBe(18)
+    expect(run(8, 1000).probeSteps).toBe(60)
+  })
+})
+
 describe('a site is reported once per flag state, not once per address (#1439 review)', () => {
   const SHARED = 0x03a000
   const BR = SHARED + 2 + 3 + 2

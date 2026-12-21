@@ -340,9 +340,13 @@ interface ProbeCtx {
  * `seen` breaks it without one.
  *
  * Cost invariant: a top-level probe is charged the sum of the OWN steps of
- * every distinct routine state it reaches, each once, whether each was
- * decided just now or remembered. So the cost, and whether the budget
- * refuses, do not depend on call order. This covers cost and the
+ * every distinct DECIDED (non-provisional) routine state it reaches, each
+ * once, whether each was decided just now or remembered. So the cost, and
+ * whether the budget refuses, do not depend on call order. A PROVISIONAL
+ * state (cut by a cycle or the depth cap, never memoised) is decoded and
+ * charged again each time it is re-decided within the probe; the total is
+ * still bounded by `budget`, and a refusal is explicit, so this costs
+ * coverage, never a wrong verdict. This covers cost and the
  * decided-versus-refused outcome only: a remembered verdict still skips the
  * depth cap, as it did before #1438, so `probeDepth` refusals may depend on
  * how deep the first caller was.
@@ -422,10 +426,12 @@ function probeReturns(
         // on them exactly as this one does.
         const r = probeReturns(ctx, callTarget(op, addr, bytes), m, x, depth + 1)
         provisional ||= r.provisional
-        // The charge site. Invariant: each routine state's own steps are
-        // paid once per top-level probe, by whoever reaches it first,
-        // whether that was a fresh decision (paid as it ran) or a remembered
-        // one (paid here), so both give the same total.
+        // The charge site. Invariant: each decided (non-provisional) routine
+        // state's own steps are paid once per top-level probe, by whoever
+        // reaches it first, whether that was a fresh decision (paid as it
+        // ran) or a remembered one (paid here), so both give the same total.
+        // A provisional state is never memoised, so each re-decision runs
+        // and pays again.
         for (const k of r.closure) {
           closure.add(k)
           if (ctx.charged.has(k)) continue
