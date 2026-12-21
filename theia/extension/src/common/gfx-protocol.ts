@@ -125,6 +125,8 @@ export interface GfxCharEditDto {
 /** What Save did. `refused` leaves the project exactly as it was. */
 export type SaveGfxResult =
   | { status: 'ok'; bytesChanged: number }
+  /** Every pixel was already what the ROM shows: no layer was added and redo is kept. */
+  | { status: 'unchanged' }
   | { status: 'refused'; reason: string; overage?: number }
   | { status: 'unavailable'; reason: string }
 

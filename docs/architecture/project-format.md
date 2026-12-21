@@ -166,8 +166,25 @@ and nothing deletes them. To recover a kept copy by hand, rename the file inside
 the folder to the next free number in `ops/redo/` (or `ops/`), keeping a
 different layer id if the project already holds that id.
 
-Known cost: a slow read parses each layer file twice (once to load, once for
-the id check); PR 2 (#1442) removes the second parse.
+A slow read (the stamp moved) reads and parses each layer file once. One
+`LayerReads` carries the content through the sweep's proof, the replay load and
+the duplicate check, and the duplicate check compares against that content, not
+the file as it is a moment later: an applied layer a pull rewrites after the
+read cannot make a differing redo copy look the same (or the reverse). The
+delete or move itself still acts on the path as it is now. A `get` that finds
+the copy differs replays the read it just made instead of reading again.
+
+An edit whose bytes all equal the current ones (after the op's mask, or for a
+gfx layer after the re-encode) is `unchanged`: no layer, nothing staged, no
+redo aside, redo kept (#1441). A stale `old` is still refused first.
+
+After the app's own edit, undo or redo the stored stamp is re-taken from the
+disk (not predicted), and only when the files that moved are exactly the ones
+that write moved; anything else (a pull landing in the same moment) drops the
+stamp and the next read re-reads. That stamp is trusted while no file's mtime
+or ctime is later than it, so the next `get` costs stats only. Residual window:
+a same-size, mtime-preserving rewrite by another process in the same clock tick
+as our write (a few ms of ctime granularity on Linux).
 
 Evidence scope: unit tests with injected failures (a mocked `fs` throwing at
 chosen calls), temp directories, one machine, Windows. A real power cut, a different
