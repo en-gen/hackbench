@@ -136,16 +136,79 @@ function pixel(p: { x: number; y: number; value: number }): {
 const isInt = (v: unknown): boolean => Number.isInteger(v)
 
 /**
+ * One read of the layer files: each file is read and parsed at most once, and
+ * everyone who needs its content during that read (the replay, the redo
+ * duplicate check, the sweep's proof) gets the SAME content. That is what
+ * keeps a slow re-read to one parse per file, and what stops a layer file
+ * rewritten by a pull between the read and a compare from changing the
+ * compare's answer: it is made against what was loaded, never the disk "now".
+ * Make one per open or re-read and drop it afterwards; it is never refreshed.
+ */
+export class LayerReads {
+  private readonly texts = new Map<string, { text: string } | { failure: unknown }>()
+  private readonly strict = new Map<string, { value: unknown } | { failure: unknown }>()
+  private readonly objects = new Map<string, Record<string, unknown> | undefined>()
+
+  private text(file: string): string {
+    let hit = this.texts.get(file)
+    if (!hit) {
+      try {
+        hit = { text: fs.readFileSync(file, 'utf8') }
+      } catch (failure) {
+        hit = { failure }
+      }
+      this.texts.set(file, hit)
+    }
+    if ('failure' in hit) throw hit.failure
+    return hit.text
+  }
+
+  /** The file's JSON exactly as JSON.parse reads it (a BOM is an error); throws as it does. */
+  parse(file: string): unknown {
+    let hit = this.strict.get(file)
+    if (!hit) {
+      try {
+        hit = { value: JSON.parse(this.text(file)) as unknown }
+      } catch (failure) {
+        hit = { failure }
+      }
+      this.strict.set(file, hit)
+    }
+    if ('failure' in hit) throw hit.failure
+    return hit.value
+  }
+
+  /** A layer file's parsed JSON (a leading BOM ignored), or undefined when it is not a JSON object. */
+  object(file: string): Record<string, unknown> | undefined {
+    if (this.objects.has(file)) return this.objects.get(file)
+    let out: Record<string, unknown> | undefined
+    try {
+      const text = this.text(file)
+      const stripped = text.replace(/^\uFEFF/, '')
+      const v = stripped === text ? this.parse(file) : (JSON.parse(stripped) as unknown)
+      out =
+        typeof v === 'object' && v !== null && !Array.isArray(v)
+          ? (v as Record<string, unknown>)
+          : undefined
+    } catch {
+      out = undefined
+    }
+    this.objects.set(file, out)
+    return out
+  }
+}
+
+/**
  * With `lenient`, a file that is not JSON, or a gfx layer this build cannot
  * read, comes back as an `unreadable` layer rather than throwing. That is
  * for `ops/redo/` only, where it refuses when redone and the project still
  * opens.
  */
-function loadFrom(dir: string, lenient = false): Layer[] {
+function loadFrom(dir: string, lenient: boolean, reads: LayerReads): Layer[] {
   return layerFiles(dir).map(f => {
     let parsed: Record<string, unknown>
     try {
-      parsed = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')) as Record<string, unknown>
+      parsed = reads.parse(path.join(dir, f)) as Record<string, unknown>
     } catch (err) {
       if (!lenient) throw err
       const reason = `${path.join(dir, f)} is not valid JSON: ${(err as Error).message}`
@@ -243,6 +306,10 @@ export interface OpsStamp {
   key: string
   /** Latest mtime or ctime of any of them, in ms. */
   newest: number
+  /** `name:size:mtime` of each file in `ops/`, in stack order. */
+  applied: string[]
+  /** The same for `ops/redo/`. */
+  redo: string[]
 }
 
 /**
@@ -255,21 +322,24 @@ export interface OpsStamp {
  */
 export function opsStamp(projectDirectory: string): OpsStamp {
   const parts: string[] = []
+  const areas: string[][] = []
   let newest = 0
   for (const dir of [opsDir(projectDirectory), redoDir(projectDirectory)]) {
+    const entries: string[] = []
     for (const f of layerFiles(dir)) {
       const st = fs.statSync(path.join(dir, f))
-      parts.push(`${f}:${st.size}:${st.mtimeMs}`)
+      entries.push(`${f}:${st.size}:${st.mtimeMs}`)
       newest = Math.max(newest, st.mtimeMs, st.ctimeMs)
     }
-    parts.push('/')
+    parts.push(...entries, '/')
+    areas.push(entries)
   }
-  return { key: parts.join('|'), newest }
+  return { key: parts.join('|'), newest, applied: areas[0]!, redo: areas[1]! }
 }
 
 /** Every persisted layer, oldest (bottom of stack) first. */
-export function loadLayers(projectDirectory: string): Layer[] {
-  return loadFrom(opsDir(projectDirectory))
+export function loadLayers(projectDirectory: string, reads = new LayerReads()): Layer[] {
+  return loadFrom(opsDir(projectDirectory), false, reads)
 }
 
 /** A layer written under a temp name, not yet part of the stack. */
@@ -308,8 +378,8 @@ export function discardStaged(staged: StagedLayer): void {
 }
 
 /** Every undone layer, oldest-undone first; the LAST is what redo re-applies. */
-export function loadRedoLayers(projectDirectory: string): Layer[] {
-  return loadFrom(redoDir(projectDirectory), true)
+export function loadRedoLayers(projectDirectory: string, reads = new LayerReads()): Layer[] {
+  return loadFrom(redoDir(projectDirectory), true, reads)
 }
 
 /** Undo's disk half: the top applied layer becomes the newest redo entry, in one rename. */
@@ -432,7 +502,7 @@ function liveForeign(pid: number): boolean {
  * fallback, not a staged temp, nothing inside an aside, no recursion. An area
  * that cannot be read (absent, or a file where the folder belongs) holds none.
  */
-function committedIds(projectDirectory: string): Set<string> {
+function committedIds(projectDirectory: string, reads: LayerReads): Set<string> {
   const ids = new Set<string>()
   for (const dir of [opsDir(projectDirectory), redoDir(projectDirectory)]) {
     let files: string[]
@@ -442,7 +512,7 @@ function committedIds(projectDirectory: string): Set<string> {
       continue
     }
     for (const f of files) {
-      const id = layerIdOf(path.join(dir, f))
+      const id = layerIdOf(reads, path.join(dir, f))
       if (id !== undefined) ids.add(id)
     }
   }
@@ -464,7 +534,7 @@ function committedIds(projectDirectory: string): Set<string> {
  * Folders and files with any other name are not ours and are never touched.
  * Evidence scope: unit tests with injected failures, one machine.
  */
-export function sweepRedoAsides(projectDirectory: string): void {
+export function sweepRedoAsides(projectDirectory: string, reads = new LayerReads()): void {
   const dir = opsDir(projectDirectory)
   let entries: fs.Dirent[]
   try {
@@ -493,26 +563,13 @@ export function sweepRedoAsides(projectDirectory: string): void {
     const m = ASIDE_NAME.exec(e.name)
     // Digits-only is the older NNNN key and `clear` the removed one: no layer id to prove.
     if (!m || /^\d+$/.test(m[1]) || m[1] === 'clear' || liveForeign(Number(m[2]))) continue
-    proof ??= committedIds(projectDirectory)
+    proof ??= committedIds(projectDirectory, reads)
     if (proof.has(m[1])) dropRedoAside(full)
   }
 }
 
 /** Prefix of the folder a same-id, different-content redo copy is moved to; never a layer area. */
 const KEPT_PREFIX = 'redo.kept.'
-
-/** A layer file's parsed JSON (a leading BOM ignored), or undefined when it is not a JSON object. */
-function parseLayerFile(file: string): Record<string, unknown> | undefined {
-  try {
-    const text = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')
-    const v: unknown = JSON.parse(text)
-    return typeof v === 'object' && v !== null && !Array.isArray(v)
-      ? (v as Record<string, unknown>)
-      : undefined
-  } catch {
-    return undefined
-  }
-}
 
 /** Deep equality of parsed JSON: key order never matters, array order does. */
 function sameJson(a: unknown, b: unknown): boolean {
@@ -589,10 +646,18 @@ function keepRedoCopy(projectDirectory: string, file: string): boolean {
  * a redo copy to be touched. Returns every id that must be hidden from the
  * redo stack in memory: deleted, moved, or (when delete and move both fail)
  * left in place. Best effort per file; nothing is ever deleted without proof.
+ *
+ * Both sides are compared as `reads` holds them: the applied layers the caller
+ * already loaded for its replay, and each redo file once. Nothing is parsed a
+ * second time, and an applied file a pull rewrites after that read cannot make
+ * a copy of the OLD content look different (or a copy of the new look the
+ * same): the proof is about what the caller replayed. The delete or move still
+ * acts on the path as it is now.
  */
 export function dropRedoDuplicates(
   projectDirectory: string,
   appliedIds: ReadonlySet<string>,
+  reads = new LayerReads(),
 ): Set<string> {
   const hidden = new Set<string>()
   const redo = redoDir(projectDirectory)
@@ -601,14 +666,14 @@ export function dropRedoDuplicates(
   const applied = opsDir(projectDirectory)
   const appliedLayers = new Map<string, Record<string, unknown>[]>()
   for (const f of layerFiles(applied)) {
-    const parsed = parseLayerFile(path.join(applied, f))
+    const parsed = reads.object(path.join(applied, f))
     const id = parsed?.id
     if (parsed === undefined || typeof id !== 'string' || !appliedIds.has(id)) continue
     appliedLayers.set(id, [...(appliedLayers.get(id) ?? []), parsed])
   }
   for (const f of redoFiles) {
     const file = path.join(redo, f)
-    const parsed = parseLayerFile(file)
+    const parsed = reads.object(file)
     const id = parsed?.id
     if (parsed === undefined || typeof id !== 'string' || !appliedIds.has(id)) continue
     hidden.add(id)
@@ -626,7 +691,7 @@ export function dropRedoDuplicates(
 }
 
 /** A layer file's id as written in its JSON, or undefined for one that is not JSON or has no string id. */
-function layerIdOf(file: string): string | undefined {
-  const id = parseLayerFile(file)?.id
+function layerIdOf(reads: LayerReads, file: string): string | undefined {
+  const id = reads.object(file)?.id
   return typeof id === 'string' ? id : undefined
 }

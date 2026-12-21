@@ -37,6 +37,8 @@ import {
   commitLayer,
   discardStaged,
   StagedLayer,
+  LayerReads,
+  OpsStamp,
 } from './OpsStore'
 
 /**
@@ -68,6 +70,43 @@ export function romFileOf(entry: WorkingRomEntry): RomFile {
 /** Lets servers that read SMW tables get romFileOf's copy and data banks without re-stating either. */
 export function smwRomOf(entry: WorkingRomEntry): SmwRom {
   return new SmwRom(romFileOf(entry))
+}
+
+/**
+ * What get() last verified against disk. `own` is set by this registry's own
+ * write: the newest time among the files right after it, so a later change by
+ * anyone else (which moves a file's ctime past it) still shows, without the
+ * racy window that would otherwise force a full re-read for 2 s after every
+ * edit, undo or redo.
+ */
+interface Stamp {
+  key: string
+  takenAt: number
+  own?: number
+}
+
+/**
+ * What a write of ours changes in the two areas, as file counts: an edit adds
+ * one applied file and removes every redo file, undo moves one applied file to
+ * redo, redo the reverse.
+ */
+interface OwnDelta {
+  appliedAdded: number
+  appliedRemoved: number
+  redoAdded: number
+  redoRemoved: number
+}
+
+const diffEntries = (
+  a: readonly string[],
+  b: readonly string[],
+): { added: number; removed: number } => {
+  const before = new Set(a)
+  const after = new Set(b)
+  return {
+    added: b.filter(x => !before.has(x)).length,
+    removed: a.filter(x => !after.has(x)).length,
+  }
 }
 
 export type WorkingRomResult =
@@ -141,7 +180,7 @@ export class WorkingRomRegistry {
    * with a disk the failure never touched, so no stamp would move. Undo and
    * redo need no such drop: every partial state they leave changes a file.
    */
-  private readonly stamps = new Map<string, { key: string; takenAt: number }>()
+  private readonly stamps = new Map<string, Stamp>()
 
   private readonly romListeners = new Set<(manifestPath: string) => void>()
   private readonly copyListeners = new Set<CopyListener>()
@@ -294,10 +333,14 @@ export class WorkingRomRegistry {
     }
 
     const cached = this.cache.get(manifestPath)
+    // What opsMatch just read when it found the copy differs: the rebuild below
+    // replays that read, so a slow get parses each layer file once, not twice.
+    let reread: { persisted: Persisted; stamp: Stamp } | undefined
     if (cached && cached.project.baseRom.sha256 === project.baseRom.sha256) {
       cached.project = project
       try {
-        if (this.opsMatch(manifestPath, cached.working, project.directory)) {
+        const checked = this.opsMatch(manifestPath, cached.working, project.directory)
+        if (checked.same) {
           // Read again every time, so a hand edit shows without a rebuild: one small file, a few byte reads.
           cached.dataBanks = resolveDataBanks(
             manifestPath,
@@ -306,6 +349,7 @@ export class WorkingRomRegistry {
           )
           return { status: 'ok', ...cached }
         }
+        reread = { persisted: checked.persisted, stamp: checked.stamp }
       } catch (err) {
         return { status: 'unreadable', reason: (err as Error).message }
       }
@@ -314,12 +358,12 @@ export class WorkingRomRegistry {
     let romPath: string
     let working: WorkingRom
     let dataBanks: DataBanks
-    let stamp: { key: string; takenAt: number }
+    let stamp: Stamp
     let wasWaiting: boolean
     try {
       // Taken BEFORE the layers are read: a write landing in between then
       // shows as a changed stamp next call, rather than being stamped as seen.
-      stamp = { key: opsStamp(project.directory).key, takenAt: Date.now() }
+      stamp = reread?.stamp ?? { key: opsStamp(project.directory).key, takenAt: Date.now() }
       const resolved = this.registry.resolveVerified(project.baseRom.sha256)
       if (!resolved) {
         const notLocated = this.markNotLocated(manifestPath, project, cached)
@@ -333,7 +377,7 @@ export class WorkingRomRegistry {
       // From the BASE bytes, before the working copy takes the buffer over: a patch layer never moves the config.
       dataBanks = resolveDataBanks(manifestPath, rom, project.baseRom.sha256)
       working = new WorkingRom(rom.buffer, rom.hasHeader)
-      const persisted = persistedOps(project.directory)
+      const persisted = reread?.persisted ?? persistedOps(project.directory)
       working.restore(persisted.applied)
       // AFTER the replay: `restore` clears the redo future, so seeding first
       // would wipe the very stack this is restoring.
@@ -393,19 +437,80 @@ export class WorkingRomRegistry {
     return { status: 'rom-not-located', baseRom: project.baseRom }
   }
 
+  /**
+   * The disk as it stands right before a write of ours, when it is still the
+   * state get() verified (same stamp key); undefined otherwise, so a write
+   * made on top of a change nobody has read yet is never stamped as seen.
+   */
+  private verifiedStamp(manifestPath: string, directory: string): OpsStamp | undefined {
+    const seen = this.stamps.get(manifestPath)
+    try {
+      const now = opsStamp(directory)
+      return seen && seen.key === now.key ? now : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * After a write of ours, re-stamps from the DISK, not from what we expect:
+   * the stamp is taken only when the files that moved are exactly the ones
+   * this write moved (`delta`), so a layer a pull dropped in between does not
+   * get stamped as seen. Anything else, or no verified stamp before the write,
+   * drops the stamp and the next get() re-reads, as it always did. Residual
+   * window: a same-size, mtime-preserving rewrite by someone else in the same
+   * clock tick as this write; on Linux ctime is coarse (a few ms).
+   */
+  private stampOwnWrite(
+    manifestPath: string,
+    directory: string,
+    before: OpsStamp | undefined,
+    delta: OwnDelta,
+  ): void {
+    try {
+      const takenAt = Date.now()
+      const after = opsStamp(directory)
+      const applied = diffEntries(before?.applied ?? [], after.applied)
+      const redo = diffEntries(before?.redo ?? [], after.redo)
+      const owned =
+        before !== undefined &&
+        applied.added === delta.appliedAdded &&
+        applied.removed === delta.appliedRemoved &&
+        redo.added === delta.redoAdded &&
+        redo.removed === delta.redoRemoved
+      if (owned) this.stamps.set(manifestPath, { key: after.key, takenAt, own: after.newest })
+      else this.stamps.delete(manifestPath)
+    } catch {
+      this.stamps.delete(manifestPath)
+    }
+  }
+
   /** Whether `ops/` on disk still holds exactly the layers `working` does. */
-  private opsMatch(manifestPath: string, working: WorkingRom, directory: string): boolean {
+  private opsMatch(
+    manifestPath: string,
+    working: WorkingRom,
+    directory: string,
+  ): { same: true } | { same: false; persisted: Persisted; stamp: Stamp } {
     const takenAt = Date.now()
     const now = opsStamp(directory)
     const seen = this.stamps.get(manifestPath)
     // Trusted only once every file is older than the window around the last
     // look: a change inside it may not have moved the key.
-    if (seen && seen.key === now.key && now.newest < seen.takenAt - RACY_MS) return true
+    // Or, for a stamp our own write took, once nothing has a time later than that write's.
+    if (seen && seen.key === now.key) {
+      if (now.newest < seen.takenAt - RACY_MS) return { same: true }
+      if (seen.own !== undefined && now.newest <= seen.own) return { same: true }
+    }
     const persisted = persistedOps(directory)
     const same =
       sameLayers(persisted.applied, working.stack) && sameLayers(persisted.redo, working.redoStack)
-    if (same) this.stamps.set(manifestPath, { key: now.key, takenAt })
-    return same
+    // Taken BEFORE the read, as in a build: a write landing during it shows next call.
+    const stamp: Stamp = { key: now.key, takenAt }
+    if (same) {
+      this.stamps.set(manifestPath, stamp)
+      return { same: true }
+    }
+    return { same: false, persisted, stamp }
   }
 
   /**
@@ -438,6 +543,7 @@ export class WorkingRomRegistry {
     req: SetWordRequest,
   ):
     | WorkingRomResult
+    | ({ status: 'unchanged' } & WorkingRomEntry)
     | { status: 'stale'; reason: string }
     | { status: 'io-error'; reason: string } {
     const r = this.get(manifestPath)
@@ -451,6 +557,13 @@ export class WorkingRomRegistry {
       ops: [{ address: addrHex(req.romAddr), old: req.oldHex, new: req.newHex, mask: req.mask }],
     }
 
+    // An edit that writes the bytes already there adds no layer and ends no
+    // redo future (#1441). Validated first, so a stale `oldHex` is still stale.
+    try {
+      if (!working.wouldChange(layer)) return { ...r, status: 'unchanged' }
+    } catch (err) {
+      return { status: 'stale', reason: (err as Error).message }
+    }
     const redo = [...working.redoStack] // append ends it; persist puts it back on a failed write
     try {
       working.append(layer)
@@ -483,6 +596,7 @@ export class WorkingRomRegistry {
     let staged: StagedLayer | undefined
     let aside: string | undefined
     let redoOnDisk = true
+    const before = this.verifiedStamp(manifestPath, dir)
     try {
       // Staged first so a failed write throws before the redo history is
       // touched; the aside rename comes before the commit so the layer never
@@ -491,6 +605,12 @@ export class WorkingRomRegistry {
       aside = setRedoAside(dir, layer.id)
       commitLayer(staged)
       if (aside) dropRedoAside(aside)
+      this.stampOwnWrite(manifestPath, dir, before, {
+        appliedAdded: 1,
+        appliedRemoved: 0,
+        redoAdded: 0,
+        redoRemoved: before?.redo.length ?? 0,
+      })
       return null
     } catch (err) {
       if (staged) compensate(() => discardStaged(staged as StagedLayer))
@@ -519,6 +639,7 @@ export class WorkingRomRegistry {
     chars: readonly GfxCharEdit[],
   ):
     | WorkingRomResult
+    | ({ status: 'unchanged' } & WorkingRomEntry)
     | { status: 'refused'; reason: string; overage?: number }
     | { status: 'io-error'; reason: string } {
     const r = this.get(manifestPath)
@@ -543,6 +664,12 @@ export class WorkingRomRegistry {
         tile: c.tile,
         pixels: c.pixels.map(p => ({ x: p.x, y: p.y, value: p.value })),
       })),
+    }
+    try {
+      if (!working.wouldChange(layer)) return { ...r, status: 'unchanged' } // #1441, as setWord
+    } catch (err) {
+      const overage = err instanceof GfxRefusal ? err.overage : undefined
+      return { status: 'refused', reason: (err as Error).message, overage }
     }
     const redo = [...working.redoStack] // append ends it; persist puts it back on a failed write
     try {
@@ -584,6 +711,7 @@ export class WorkingRomRegistry {
     }
     if (!layer) return { status: 'ok', ...stateOf(working) }
 
+    const before = this.verifiedStamp(manifestPath, project.directory)
     try {
       // One rename, so the layer is in one area before and after; a failure
       // changes nothing on disk. The move names the layer, so a file pulled on
@@ -597,6 +725,12 @@ export class WorkingRomRegistry {
       return { status: 'io-error', reason: (err as Error).message }
     }
 
+    this.stampOwnWrite(manifestPath, project.directory, before, {
+      appliedAdded: 0,
+      appliedRemoved: 1,
+      redoAdded: 1,
+      redoRemoved: 0,
+    })
     return { status: 'ok', ...stateOf(working) }
   }
 
@@ -621,6 +755,7 @@ export class WorkingRomRegistry {
     }
     if (!layer) return { status: 'ok', ...stateOf(working) }
 
+    const before = this.verifiedStamp(manifestPath, project.directory)
     try {
       moveRedoToLayers(project.directory, layer.id) // one rename, as in undo
     } catch (err) {
@@ -628,8 +763,19 @@ export class WorkingRomRegistry {
       return { status: 'io-error', reason: (err as Error).message }
     }
 
+    this.stampOwnWrite(manifestPath, project.directory, before, {
+      appliedAdded: 1,
+      appliedRemoved: 0,
+      redoAdded: 0,
+      redoRemoved: 1,
+    })
     return { status: 'ok', ...stateOf(working) }
   }
+}
+
+interface Persisted {
+  applied: Layer[]
+  redo: Layer[]
 }
 
 /**
@@ -647,12 +793,15 @@ export class WorkingRomRegistry {
  * touches the disk only when something is stray, and only on a read that is
  * already re-reading.
  */
-function persistedOps(directory: string): { applied: Layer[]; redo: Layer[] } {
-  sweepRedoAsides(directory)
-  const applied = loadLayers(directory) // throws on a damaged layer, before anything is deleted
+function persistedOps(directory: string): Persisted {
+  // One read for everything below: each layer file is parsed once, and the
+  // redo duplicate check compares against the content the replay loaded.
+  const reads = new LayerReads()
+  sweepRedoAsides(directory, reads)
+  const applied = loadLayers(directory, reads) // throws on a damaged layer, before anything is deleted
   const ids = new Set(applied.map(l => l.id))
-  const hidden = dropRedoDuplicates(directory, ids)
-  return { applied, redo: loadRedoLayers(directory).filter(l => !hidden.has(l.id)) }
+  const hidden = dropRedoDuplicates(directory, ids, reads)
+  return { applied, redo: loadRedoLayers(directory, reads).filter(l => !hidden.has(l.id)) }
 }
 
 /**
