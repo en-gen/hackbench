@@ -117,8 +117,9 @@ export const DEFAULT_INSN_BUDGET = 6000
  *  every nested call rather than along one line or per call, each decided
  *  (non-provisional) routine state charged its own steps once and each
  *  provisional state again per re-decision. Exhausting it REFUSES. It is
- *  also the bound on real work per top-level probe (#1438): a remembered
- *  callee's charge is not work, so real steps never exceed it.
+ *  also the bound on decoded steps per top-level probe (#1438): a remembered
+ *  callee's charge is not a decode, so decoded steps never exceed it. The
+ *  closure merge is not counted (see `probeReturns`).
  *  Measured peak charge of one top-level probe, 1424-1473 per ROM (7 ROMs x
  *  201 ids through `walkHandler`; one run, one machine; real steps peaked
  *  at 629-664); 4000 is about 2.7x the worst. */
@@ -345,8 +346,8 @@ interface ProbeCtx {
  * once, whether each was decided just now or remembered. So the cost, and
  * whether the budget refuses, do not depend on call order. A PROVISIONAL
  * state (cut by a cycle or the depth cap, never memoised) is decoded and
- * charged again each time it is re-decided within the probe; the total is
- * still bounded by `budget`, and a refusal is explicit, so this costs
+ * charged again each time it is re-decided within the probe; decoded steps
+ * are still bounded by `budget`, and a refusal is explicit, so this costs
  * coverage, never a wrong verdict. The first refusal met is kept, so when a
  * depth refusal precedes budget exhaustion the stop reads `probeDepth`
  * although the budget ran out; the verdict is still a refusal, never a
@@ -355,9 +356,10 @@ interface ProbeCtx {
  * depth cap, as it did before #1438, so `probeDepth` refusals may depend on
  * how deep the first caller was.
  * Both ceilings refuse rather than decide. The step ceiling is shared by
- * the whole recursion, so work is bounded by `budget` per top-level call
- * however the calls branch. Verdicts that were cut short by the depth cap
- * or a cycle are still not remembered; bounding the shared work is what
+ * the whole recursion, so decoded steps are bounded by `budget` per
+ * top-level call however the calls branch; the closure merge at each call
+ * site is not counted. Verdicts that were cut short by the depth cap or a
+ * cycle are still not remembered; bounding the shared decoding is what
  * keeps that affordable.
  * `docs/sprites/sprite-gfx-routine-reading.md` section 2.
  */
