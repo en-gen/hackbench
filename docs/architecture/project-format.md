@@ -101,15 +101,86 @@ portable: clone the project on another machine and undo still works, with no
 dependency on the machine that made the edit.
 
 Undo does not delete. A layer taken off the stack moves to `ops/redo/`, same
-format and same naming, so a redo survives closing the project. It nests
-inside `ops/` so everything op-shaped lives under one directory, and the
-applied-stack reader is unaffected because it filters to `.json` and a
-directory is not one.
+format and same naming, so a redo survives closing the project. Undo and redo
+are each ONE rename between the two folders, so a failure leaves the layer in
+exactly one of them. The folder nests inside `ops/` so everything op-shaped
+lives under one directory, and the applied-stack reader is unaffected because
+it filters to `.json` and a directory is not one.
 
-A new edit writes its layer as `NNNN.json.tmp`, clears `ops/redo/`, then renames the
-file to `NNNN.json`. A write that fails before the clear therefore keeps the redo
-history, and a stray `.tmp` after a crash is not a layer (the reader keeps an
-exact `.json` suffix).
+A new edit stages its layer as a flushed `NNNN.json.<pid>.tmp`, renames
+`ops/redo/` aside to `ops/redo.gone.<layerId>-<pid>-<time>` (`layerId` is the
+new layer's id, a UUID for new layers; skipped when `redo/` holds no layer
+files), renames the temp file to `NNNN.json` (retrying the short Windows
+locks), then drops the aside best effort: rename to `ops/redo.dead.<...>`
+first, then delete, so a delete that dies part-way never leaves something that
+looks like live history. A failure before the commit renames the aside back
+and removes the temp, so a refused edit leaves the layers and the redo history
+as they were. If the rename back fails too, the edit is still refused and the
+aside is kept.
+
+Opening a project never restores and never deletes history it cannot prove is
+garbage. An aside is deleted only when a layer file on disk proves its edit
+committed: a layer whose `id`, read from the file's JSON, equals the aside's
+`layerId`, found in an exact `NNNN.json` directly in `ops/` or `ops/redo/` (not
+a temp, not inside an aside, not a file name), checked at the moment of the
+delete. Every other aside is kept and ignored. After a crash between the aside
+and the commit, that redo history is therefore hidden, never deleted: it stays
+in its `redo.gone.*` folder, invisible to load and the stamp, and can be moved
+back by hand. A `redo.dead.*` folder is the leftover of a delete and is
+finished on open. An aside or staged temp whose pid is another live process is
+skipped (that process may be mid-edit); a temp of ours or of a dead pid is
+removed (a stray `.tmp` is never a layer: the reader keeps an exact `.json`
+suffix). Only the exact generated names (directories for asides) are touched;
+a folder like `redo.gone-notes` or `redo.gone.x-mine`, and `ops/redo` when it
+is a file, are never touched, and neither is an aside in the older
+`redo.gone.NNNN-<pid>-<time>` shape, which names no layer id to prove. Names
+of the exact generated shape, `redo.gone.*` and `redo.dead.*`, are owned by
+HackBench: a `redo.dead.<x>-<n>-<7+ lowercase alphanumerics>` folder is
+deleted even if a user made it.
+
+The proof (the set of layer ids committed on disk) is computed once per sweep,
+not once per aside. One case looks like lost history and is not: an aside whose
+edit committed, but whose only redo copy moved into a LATER aside, is not
+proven by a layer on disk that is still there, so it stays hidden forever and
+looks like a genuine hidden one. Moving it back by hand would bring back stale
+history. To tell: compare its layer ids with those in `ops/` and `ops/redo/`;
+if all of them appear there, it is stale and can be deleted.
+
+A redo copy that shares an applied layer's id is deleted only when it is the
+same layer: its PARSED content equals the applied file's (the JSON values, so
+line endings, a BOM, key order and trailing whitespace do not matter, and `1`
+and `1.0` are the same). Otherwise it is never deleted and never offered as a
+redo. A comparison that throws (a pathologically nested pair overflowing the
+stack) counts as not the same. Ordinary redo layers whose ids are not applied
+are untouched. `dropRedoDuplicates` compares parsed JSON and does not validate.
+A redo file with no usable string id (not JSON, an array, or an object without
+an id) stays in `ops/redo/` and is offered as an unreadable redo (an edit sets
+the redo folder aside and drops it). A copy that is not the same is
+moved by one rename into its own `ops/redo.kept.<name>-<pid>-<time>` folder
+(created exclusively, so an earlier kept copy is never replaced). An empty
+`redo.kept.*` folder left by a crash between the mkdir and the rename is
+harmless: it is ignored and never deleted. If the move
+fails the file stays in `ops/redo/` and is hidden from the redo stack in memory
+for that read. Load, the stamp and the open sweep ignore `redo.kept.*` folders,
+and nothing deletes them. To recover a kept copy by hand, rename the file inside
+the folder to the next free number in `ops/redo/` (or `ops/`), keeping a
+different layer id if the project already holds that id.
+
+Known cost: a slow read parses each layer file twice (once to load, once for
+the id check); PR 2 (#1442) removes the second parse.
+
+Evidence scope: unit tests with injected failures (a mocked `fs` throwing at
+chosen calls), temp directories, one machine, Windows. A real power cut, a different
+filesystem, or a second process editing at the same instant is not tested.
+
+File names are numeric: the next one is one past the highest on disk (a gap
+cannot make a write land on an existing layer), padded to at least four
+digits, and layers sort by value so `10000.json` follows `9999.json`. A layer
+found in both folders (a pull, a crash in an older build) keeps its applied
+copy; opening settles the redo copy (above), but only after the applied folder has
+loaded (a damaged applied layer fails the open and keeps every redo copy). A folder that cannot be read, other than
+"not found", refuses the edit rather than reading as empty. There is no lock
+between two processes on one project (#658 case 1 remains).
 
 A project created before `ops/` existed reads back as an empty stack rather
 than an error.

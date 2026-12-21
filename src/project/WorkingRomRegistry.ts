@@ -11,6 +11,7 @@
  * by each `*ServiceImpl` today.
  */
 import * as path from 'path'
+import { randomUUID } from 'crypto'
 import { openProject, Project, RomIdentity, romIdentity } from './Project'
 import { readRomBounded } from './BoundedRead'
 import { RomRegistry } from './RomRegistry'
@@ -22,13 +23,15 @@ import { GfxCharEdit, GfxRefusal } from '../rom/GfxLayer'
 import { Layer, WorkingRom } from './WorkingRom'
 import {
   loadLayers,
-  appendLayer,
   isGfxCharEdit,
-  popLayer,
   loadRedoLayers,
-  pushRedoLayer,
-  popRedoLayer,
-  clearRedo,
+  setRedoAside,
+  restoreRedoAside,
+  dropRedoAside,
+  sweepRedoAsides,
+  dropRedoDuplicates,
+  moveLayerToRedo,
+  moveRedoToLayers,
   opsStamp,
   stageLayer,
   commitLayer,
@@ -442,7 +445,7 @@ export class WorkingRomRegistry {
     const { working } = r
 
     const layer: Layer = {
-      id: `edit-${Date.now().toString(36)}-${Math.floor(Math.random() * 0xffff).toString(36)}`,
+      id: `edit-${randomUUID()}`,
       label: `set ${addrHex(req.romAddr)} to ${req.newHex}`,
       scope: 'edit',
       ops: [{ address: addrHex(req.romAddr), old: req.oldHex, new: req.newHex, mask: req.mask }],
@@ -462,13 +465,13 @@ export class WorkingRomRegistry {
 
   /**
    * The disk half of an edit whose layer `append` has already put on the
-   * stack (staged write, clear redo, rename). `append` ended the redo future
-   * in memory, so a failure before the clear completed puts `redo` back
-   * (memory only; disk was never touched) and the held copy stays the live
-   * instance. After the clear the disk has lost it too, and the stamp drop
-   * reloads. The layer is popped straight back off either way: an edit live
-   * in memory but never on disk would show as committed, then be gone on
-   * reopen.
+   * stack: stage, move `ops/redo/` aside (one rename), commit, then delete
+   * the aside best effort. `append` ended the redo future in memory, so any
+   * failure that leaves `ops/redo/` as it was puts `redo` back and the held
+   * copy stays live. If the aside cannot be put back it is kept, hidden (open
+   * never restores it), and the stamp drop reloads. The layer is popped back off
+   * either way: an edit live in memory but never on disk would show as
+   * committed, then be gone on reopen.
    */
   private persist(
     manifestPath: string,
@@ -476,21 +479,30 @@ export class WorkingRomRegistry {
     layer: Layer,
     redo: readonly Layer[],
   ): { status: 'io-error'; reason: string } | null {
+    const dir = r.project.directory
     let staged: StagedLayer | undefined
-    let cleared = false
+    let aside: string | undefined
+    let redoOnDisk = true
     try {
-      // Staged first so a failed write throws before clearRedo can destroy
-      // the redo history; the rename comes after the clear so the layer
-      // never sits on disk next to a redo future it ended.
-      staged = stageLayer(r.project.directory, layer)
-      clearRedo(r.project.directory)
-      cleared = true
+      // Staged first so a failed write throws before the redo history is
+      // touched; the aside rename comes before the commit so the layer never
+      // sits on disk next to a redo future it ended.
+      staged = stageLayer(dir, layer)
+      aside = setRedoAside(dir, layer.id)
       commitLayer(staged)
+      if (aside) dropRedoAside(aside)
       return null
     } catch (err) {
       if (staged) compensate(() => discardStaged(staged as StagedLayer))
+      if (aside) {
+        redoOnDisk = false
+        compensate(() => {
+          restoreRedoAside(dir, aside as string)
+          redoOnDisk = true
+        })
+      }
       r.working.pop()
-      if (!cleared) r.working.restoreRedo(redo)
+      if (redoOnDisk) r.working.restoreRedo(redo)
       this.stamps.delete(manifestPath)
       return { status: 'io-error', reason: (err as Error).message }
     }
@@ -498,10 +510,9 @@ export class WorkingRomRegistry {
 
   /**
    * Append ONE gfx layer holding `chars`: what the GFX view's Save sends.
-   * Same order as setWord (append validates, then persist stages, clears
-   * redo and renames; popped back if that fails). A GfxRefusal (the arena would
-   * overflow, a character the file lacks) comes back as `refused` with the
-   * stack untouched.
+   * Same order as setWord (append validates, then persist; popped back if
+   * that fails). A GfxRefusal (the arena would overflow, a character the file
+   * lacks) comes back as `refused` with the stack untouched.
    */
   setGfx(
     manifestPath: string,
@@ -523,7 +534,7 @@ export class WorkingRomRegistry {
     }
     const n = chars.length
     const layer: Layer = {
-      id: `gfx-${Date.now().toString(36)}-${Math.floor(Math.random() * 0xffff).toString(36)}`,
+      id: `gfx-${randomUUID()}`,
       label: `paint ${n} ${n === 1 ? 'character' : 'characters'}`,
       kind: 'gfx',
       // Copied: the stack must not alias objects the caller may reuse.
@@ -574,17 +585,10 @@ export class WorkingRomRegistry {
     if (!layer) return { status: 'ok', ...stateOf(working) }
 
     try {
-      // Destination first: a failure part-way leaves the layer in both areas,
-      // which the next get() sees and reloads, never in neither. The pop names
-      // the layer, so a file pulled on top since get() is refused rather than
-      // deleted in place of this one.
-      pushRedoLayer(project.directory, layer)
-      try {
-        popLayer(project.directory, layer.id)
-      } catch (err) {
-        compensate(() => popRedoLayer(project.directory, layer.id))
-        throw err
-      }
+      // One rename, so the layer is in one area before and after; a failure
+      // changes nothing on disk. The move names the layer, so a file pulled on
+      // top since get() is refused rather than moved in place of this one.
+      moveLayerToRedo(project.directory, layer.id)
     } catch (err) {
       // Put it back: an undo live in memory but not on disk would come back
       // from the dead on the next launch, which is the same failure mode
@@ -618,15 +622,9 @@ export class WorkingRomRegistry {
     if (!layer) return { status: 'ok', ...stateOf(working) }
 
     try {
-      appendLayer(project.directory, layer) // destination first, as in undo
-      try {
-        popRedoLayer(project.directory, layer.id)
-      } catch (err) {
-        compensate(() => popLayer(project.directory, layer.id))
-        throw err
-      }
+      moveRedoToLayers(project.directory, layer.id) // one rename, as in undo
     } catch (err) {
-      working.undo() // roll back, same reasoning as undo's own failure path
+      working.undo() // roll back; disk is unchanged, so memory must be too
       return { status: 'io-error', reason: (err as Error).message }
     }
 
@@ -636,26 +634,37 @@ export class WorkingRomRegistry {
 
 /**
  * Both areas as the working copy should hold them. A layer in BOTH is what a
- * half-done move leaves (undo and redo write the destination first); it is
- * applied, and its redo copy is dropped rather than offered as a redo that
- * would either refuse as stale or apply the layer twice.
+ * crash mid-move in an older build, or a pull, leaves; it is applied, and its
+ * redo copy never reaches the redo stack, which would refuse as stale or apply
+ * the layer twice. dropRedoDuplicates settles the file: a copy whose parsed
+ * content equals the applied layer is deleted; one that differs is moved to a
+ * `redo.kept.*` folder, never deleted. Either way the id is filtered out of
+ * the redo stack in memory, so a failed delete or move still hides it. This
+ * runs only after the applied area has loaded, so a damaged applied layer
+ * makes the open fail with every redo copy intact. Leftovers of an interrupted
+ * edit (an aside folder, a staged temp) are settled first (sweepRedoAsides),
+ * which deletes only what disk proves committed and never restores. All of it
+ * touches the disk only when something is stray, and only on a read that is
+ * already re-reading.
  */
 function persistedOps(directory: string): { applied: Layer[]; redo: Layer[] } {
-  const applied = loadLayers(directory)
+  sweepRedoAsides(directory)
+  const applied = loadLayers(directory) // throws on a damaged layer, before anything is deleted
   const ids = new Set(applied.map(l => l.id))
-  return { applied, redo: loadRedoLayers(directory).filter(l => !ids.has(l.id)) }
+  const hidden = dropRedoDuplicates(directory, ids)
+  return { applied, redo: loadRedoLayers(directory).filter(l => !hidden.has(l.id)) }
 }
 
 /**
  * Runs a compensating write whose own failure must not replace the error
- * that made it necessary: the layer is then left in both areas, which
- * persistedOps reads as applied.
+ * that made it necessary: whatever it could not put back is left for the
+ * next read to reconcile (persistedOps).
  */
 function compensate(undoWrite: () => void): void {
   try {
     undoWrite()
   } catch {
-    // Reported through the original error; see persistedOps.
+    // Reported through the original error.
   }
 }
 

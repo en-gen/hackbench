@@ -18,11 +18,15 @@ import {
   smwRomOf,
 } from '../../../src/project/WorkingRomRegistry'
 import {
-  appendLayer,
+  commitLayer,
+  moveLayerToRedo,
+  setRedoAside,
+  stageLayer,
   loadLayers,
   loadRedoLayers,
-  pushRedoLayer,
+  opsStamp,
 } from '../../../src/project/OpsStore'
+import { appendLayer, pushRedoLayer } from '../support/opsFixtures'
 import { GfxLayer, Layer, WorkingRom } from '../../../src/project/WorkingRom'
 import { loromToOffset } from '../../../src/rom/addressing'
 import { GfxTable } from '../../../src/rom/GfxTable'
@@ -38,15 +42,26 @@ import { slow } from '../support/loadTimeout'
  * mid-operation). Portable, unlike provoking real I/O errors, and CI is Linux.
  */
 const fsFault = vi.hoisted(() => ({
-  hook: null as null | ((call: string, target: string) => void),
+  hook: null as null | ((call: string, target: string) => void | { value: unknown }),
 }))
 vi.mock('fs', async importOriginal => {
   const actual = await importOriginal<typeof import('fs')>()
   const wrapped: Record<string, unknown> = { ...actual }
-  for (const name of ['writeFileSync', 'unlinkSync', 'rmSync', 'renameSync'] as const) {
+  for (const name of [
+    'writeFileSync',
+    'unlinkSync',
+    'rmSync',
+    'renameSync',
+    'openSync',
+    'writeSync',
+    'mkdirSync',
+    'readdirSync',
+    'existsSync',
+  ] as const) {
     const real = actual[name] as (...args: unknown[]) => unknown
     wrapped[name] = (...args: unknown[]) => {
-      fsFault.hook?.(name, String(args[0]))
+      const out = fsFault.hook?.(name, String(args[0]))
+      if (out && 'value' in out) return out.value
       return real(...args)
     }
   }
@@ -117,7 +132,9 @@ describe('WorkingRomRegistry', () => {
 
   it('a project folder that refuses the write still gets the detection, not a config refusal (#755)', () => {
     const { manifestPath } = makeProject()
-    fsFault.hook = (_call, target) => {
+    fsFault.hook = (call, target) => {
+      // Writes only: a read-only folder still reads, and the existence probes must not trip.
+      if (call === 'existsSync' || call === 'readdirSync') return
       if (target.includes('data-banks')) throw new Error('EACCES: read-only')
     }
     const r = working.get(manifestPath)
@@ -143,7 +160,12 @@ describe('WorkingRomRegistry', () => {
 
     const persisted = loadLayers(r1.project.directory)
     expect(persisted).toHaveLength(1)
-    expect(persisted[0].ops[0]).toEqual({ address: '$00B2CE', old: '$391F', new: '$03E0' })
+    const first = persisted[0]
+    expect('ops' in first ? first.ops[0] : undefined).toEqual({
+      address: '$00B2CE',
+      old: '$391F',
+      new: '$03E0',
+    })
   })
 
   it('each call against the newly-committed value records its own layer, in order', () => {
@@ -447,10 +469,8 @@ describe('WorkingRomRegistry', () => {
         working.setGfx(manifestPath, [{ file: 2, tile: 0, pixels: px(5) }])
         const undone = opened(manifestPath).w.stack[0].id
         working.undo(manifestPath)
-        fsFault.hook = (call, target) => {
-          if (call === 'writeFileSync' && !target.includes(`${path.sep}redo${path.sep}`)) {
-            throw new Error('disk full')
-          }
+        fsFault.hook = call => {
+          if (call === 'writeSync') throw new Error('disk full')
         }
         const r = working.setGfx(manifestPath, [{ file: 2, tile: 1, pixels: px(6) }])
         fsFault.hook = null
@@ -466,10 +486,8 @@ describe('WorkingRomRegistry', () => {
         const held = opened(manifestPath).w
         const undone = held.stack[0].id
         working.undo(manifestPath)
-        fsFault.hook = (call, target) => {
-          if (call === 'writeFileSync' && !target.includes(`${path.sep}redo${path.sep}`)) {
-            throw new Error('disk full')
-          }
+        fsFault.hook = call => {
+          if (call === 'writeSync') throw new Error('disk full')
         }
         expect(working.setGfx(manifestPath, [{ file: 2, tile: 1, pixels: px(6) }]).status).toBe(
           'io-error',
@@ -483,7 +501,7 @@ describe('WorkingRomRegistry', () => {
         const { manifestPath } = gfxProject()
         const held = opened(manifestPath).w // get() would reload from disk and hide a leak
         fsFault.hook = call => {
-          if (call === 'writeFileSync') throw new Error('disk full')
+          if (call === 'writeSync') throw new Error('disk full')
         }
         const r = working.setGfx(manifestPath, [{ file: 2, tile: 0, pixels: px(5) }])
         expect(r.status).toBe('io-error')
@@ -638,11 +656,24 @@ describe('WorkingRomRegistry', () => {
     })
   })
 
-  // Undo/redo move a layer between two areas in two writes. Neither a failed
-  // write nor a pull landing between them may lose the layer or leave memory
-  // and disk disagreeing.
-  describe('a move between ops/ and ops/redo/ that fails part-way', () => {
+  // Undo and redo are one rename between the two areas, and an edit is stage,
+  // move the redo area aside, commit. No failed step, and no pull landing
+  // mid-way, may lose a layer or leave memory and disk disagreeing (#1440,
+  // #666, #225). Faults are injected through the fs mock above.
+  describe('the edit store under injected file failures', () => {
+    const ops = (dir: string) => path.join(dir, 'ops')
     const inRedo = (target: string) => target.includes(`${path.sep}redo${path.sep}`)
+    const aside = (target: string) => target.includes('redo.gone')
+    const isTmp = (target: string) => target.endsWith('.tmp')
+    const asidesIn = (dir: string) =>
+      fs.readdirSync(ops(dir)).filter(f => f.startsWith('redo.gone'))
+    const deadIn = (dir: string) => fs.readdirSync(ops(dir)).filter(f => f.startsWith('redo.dead'))
+    const busy = () => Object.assign(new Error('busy'), { code: 'EPERM' })
+    const aLayer = (id: string, old: string, neu: string): Layer => ({
+      id,
+      label: id,
+      ops: [{ address: '$00B2CE', old, new: neu }],
+    })
 
     function editedOnce(): { manifestPath: string; w: WorkingRom; dir: string; mine: string } {
       const { manifestPath } = makeProject()
@@ -651,11 +682,54 @@ describe('WorkingRomRegistry', () => {
       if (r.status !== 'ok') throw new Error('unreachable')
       return { manifestPath, w: r.working, dir: r.project.directory, mine: r.working.stack[0].id }
     }
+    const wr = (oldHex: string, newHex: string) => ({ romAddr: MARIO_RED_ADDR, oldHex, newHex })
+    const tmpsIn = (dir: string) => fs.readdirSync(ops(dir)).filter(f => f.endsWith('.tmp'))
+    const fresh = (manifestPath: string) => {
+      const f = new WorkingRomRegistry(romRegistry).get(manifestPath)
+      if (f.status !== 'ok') throw new Error('unreachable')
+      return f
+    }
 
-    it('undo whose redo write fails keeps the layer applied, in memory and on disk', () => {
-      const { manifestPath, w, dir, mine } = editedOnce()
+    // The aside name carries the layer id, so two edits must never share one (the old 16-bit suffix could).
+    it('new layer ids are UUIDs and unique across many edits', () => {
+      const { manifestPath, dir } = editedOnce()
+      const hex = (n: number): string => `$${n.toString(16).toUpperCase().padStart(4, '0')}`
+      for (let i = 0; i < 40; i++) {
+        expect(working.setWord(manifestPath, wr(hex(0x1000 + i), hex(0x1001 + i))).status).toBe(
+          'ok',
+        )
+      }
+      const found = loadLayers(dir).map(l => l.id)
+      expect(new Set(found).size).toBe(41)
+      for (const id of found) expect(id).toMatch(/^edit-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/)
+    })
+
+    // Persist order: the aside is taken only after the temp layer is on disk, so a failed
+    // write never touches ops/redo, even when an aside restore would also have failed.
+    it('a failed temp write leaves redo untouched: no rename of ops/redo is attempted', () => {
+      const { manifestPath, dir, mine } = editedOnce()
+      working.undo(manifestPath)
+      const renames: string[] = []
       fsFault.hook = (call, target) => {
-        if (call === 'writeFileSync' && inRedo(target)) throw new Error('disk full')
+        if (call === 'renameSync') {
+          renames.push(target)
+          throw new Error('locked')
+        }
+        if ((call === 'openSync' || call === 'writeFileSync') && isTmp(target))
+          throw new Error('disk full')
+      }
+      expect(working.setWord(manifestPath, wr('$391F', '$2000')).status).toBe('io-error')
+      fsFault.hook = null
+
+      expect(renames.filter(t => inRedo(t) || t.endsWith(`${path.sep}redo`))).toEqual([])
+      expect(loadRedoLayers(dir).map(l => l.id)).toEqual([mine])
+      expect(asidesIn(dir)).toEqual([])
+    })
+
+    it('undo whose move fails keeps the layer applied, in memory and on disk', () => {
+      const { manifestPath, w, dir, mine } = editedOnce()
+      fsFault.hook = call => {
+        if (call === 'renameSync') throw new Error('locked')
       }
 
       expect(working.undo(manifestPath).status).toBe('io-error')
@@ -669,11 +743,11 @@ describe('WorkingRomRegistry', () => {
       expect(r.working.stack.map(l => l.id)).toEqual([mine])
     })
 
-    it('redo whose applied write fails keeps the layer redoable, in memory and on disk', () => {
+    it('redo whose move fails keeps the layer redoable, in memory and on disk', () => {
       const { manifestPath, w, dir, mine } = editedOnce()
       working.undo(manifestPath)
-      fsFault.hook = (call, target) => {
-        if (call === 'writeFileSync' && !inRedo(target)) throw new Error('disk full')
+      fsFault.hook = call => {
+        if (call === 'renameSync') throw new Error('locked')
       }
 
       expect(working.redo(manifestPath).status).toBe('io-error')
@@ -687,41 +761,58 @@ describe('WorkingRomRegistry', () => {
       expect(r.working.redoStack.map(l => l.id)).toEqual([mine])
     })
 
-    it('undo refuses to delete a layer pulled on top between get() and the delete', () => {
-      const { manifestPath, dir, mine } = editedOnce()
-      fsFault.hook = (call, target) => {
-        if (call !== 'writeFileSync' || !inRedo(target)) return
-        fsFault.hook = null
-        appendLayer(dir, {
-          id: 'pulled',
-          label: 'pulled',
-          ops: [{ address: '$00B2CE', old: '$1000', new: '$2000' }],
-        })
-      }
-
-      expect(working.undo(manifestPath).status).toBe('io-error')
-
-      expect(loadLayers(dir).map(l => l.id)).toEqual([mine, 'pulled'])
-      expect(loadRedoLayers(dir)).toEqual([])
-      const r = working.get(manifestPath)
-      if (r.status !== 'ok') throw new Error('unreachable')
-      expect(r.working.stack.map(l => l.id)).toEqual([mine, 'pulled'])
-    })
-
-    it('redo refuses to delete a redo layer pulled on top between get() and the delete', () => {
+    // #1440 item 4: develop wrote the destination, then failed to delete the
+    // source and the compensating delete, so the layer sat in both areas and a
+    // fresh read applied a redo the caller was told had failed.
+    it('a redo that reports an error is not applied on the next read', () => {
       const { manifestPath, dir, mine } = editedOnce()
       working.undo(manifestPath)
       fsFault.hook = (call, target) => {
-        if (call !== 'writeFileSync' || inRedo(target)) return
+        if (call === 'unlinkSync') throw new Error('locked')
+        if (call === 'renameSync' && inRedo(target)) throw new Error('locked too')
+      }
+      expect(working.redo(manifestPath)).toMatchObject({ status: 'io-error' })
+      fsFault.hook = null
+
+      const f = fresh(manifestPath)
+      expect(f.working.stack).toEqual([])
+      expect(f.working.redoStack.map(l => l.id)).toEqual([mine])
+      expect(loadLayers(dir)).toEqual([])
+    })
+
+    // The pull lands before the move names its layer (mkdirSync is the first
+    // call after get()); the move must refuse rather than move the wrong file.
+    it('undo refuses to move a layer pulled on top between get() and the move', () => {
+      const { manifestPath, dir, mine } = editedOnce()
+      fsFault.hook = (call, target) => {
+        if (call !== 'mkdirSync' || !target.endsWith(`${path.sep}redo`)) return
         fsFault.hook = null
-        pushRedoLayer(dir, {
-          id: 'pulled',
-          label: 'pulled',
-          ops: [{ address: '$00B2CE', old: '$391F', new: '$2000' }],
-        })
+        appendLayer(dir, aLayer('pulled', '$1000', '$2000'))
+      }
+
+      expect(working.undo(manifestPath)).toMatchObject({
+        status: 'io-error',
+        reason: expect.stringContaining('pulled'),
+      })
+      fsFault.hook = null
+
+      expect(loadLayers(dir).map(l => l.id)).toEqual([mine, 'pulled'])
+      expect(loadRedoLayers(dir)).toEqual([])
+      expect(working.get(manifestPath)).toMatchObject({ status: 'ok' })
+      expect(working.editStack(manifestPath)).toMatchObject({ canRedo: false })
+    })
+
+    it('redo refuses to move a redo layer pulled on top between get() and the move', () => {
+      const { manifestPath, dir, mine } = editedOnce()
+      working.undo(manifestPath)
+      fsFault.hook = (call, target) => {
+        if (call !== 'mkdirSync' || !target.endsWith(`${path.sep}ops`)) return
+        fsFault.hook = null
+        pushRedoLayer(dir, aLayer('pulled', '$391F', '$2000'))
       }
 
       expect(working.redo(manifestPath).status).toBe('io-error')
+      fsFault.hook = null
 
       expect(loadLayers(dir)).toEqual([])
       expect(loadRedoLayers(dir).map(l => l.id)).toEqual([mine, 'pulled'])
@@ -731,136 +822,415 @@ describe('WorkingRomRegistry', () => {
       expect(r.working.redoStack.map(l => l.id)).toEqual([mine, 'pulled'])
     })
 
-    // The refusal's compensating delete fails too, stranding the layer in
-    // both areas. It must read as applied, not also as a redo, and the
-    // refusal (the cause) must be what the caller is told.
-    it('a layer stranded in both areas by a failed compensation reads as applied only', () => {
+    // #1440 item 3: a layer in both areas with the duplicate last. Develop
+    // kept the stray file, so an undo wrote a second copy and every redo
+    // failed on the top-of-stack check.
+    it('a layer in both areas, duplicate last: opening removes the redo copy and undo and redo work', () => {
       const { manifestPath, dir, mine } = editedOnce()
-      fsFault.hook = (call, target) => {
-        if (call === 'unlinkSync' && inRedo(target)) throw new Error('locked')
-        if (call !== 'writeFileSync' || !inRedo(target)) return
-        appendLayer(dir, {
-          id: 'pulled',
-          label: 'pulled',
-          ops: [{ address: '$00B2CE', old: '$1000', new: '$2000' }],
+      working.setWord(manifestPath, wr('$1000', '$2000'))
+      working.undo(manifestPath) // redo: [B]
+      const [a, b] = [loadLayers(dir)[0], loadRedoLayers(dir)[0]]
+      pushRedoLayer(dir, a) // redo: [B, A]; A is applied too
+
+      const f = fresh(manifestPath)
+      expect(f.working.stack.map(l => l.id)).toEqual([mine])
+      expect(f.working.redoStack.map(l => l.id)).toEqual([b.id])
+      expect(loadRedoLayers(dir).map(l => l.id)).toEqual([b.id])
+
+      const reg = new WorkingRomRegistry(romRegistry)
+      expect(reg.undo(manifestPath)).toMatchObject({ status: 'ok', canRedo: true })
+      expect(loadRedoLayers(dir).map(l => l.id)).toEqual([b.id, mine])
+      expect(reg.redo(manifestPath)).toMatchObject({ status: 'ok', canRedo: true })
+      expect(reg.redo(manifestPath)).toMatchObject({ status: 'ok', canRedo: false })
+      expect(loadLayers(dir).map(l => l.id)).toEqual([mine, b.id])
+      expect(loadRedoLayers(dir)).toEqual([])
+    })
+
+    it('a duplicate redo copy is also removed when it arrives under an open project', () => {
+      const { manifestPath, dir, mine } = editedOnce()
+      working.setWord(manifestPath, wr('$1000', '$2000'))
+      working.undo(manifestPath)
+      pushRedoLayer(dir, loadLayers(dir)[0])
+      expect(working.undo(manifestPath)).toMatchObject({ status: 'ok' })
+      expect(loadRedoLayers(dir).filter(l => l.id === mine)).toHaveLength(1)
+      expect(working.redo(manifestPath).status).toBe('ok')
+    })
+
+    // #1440 re-review: a same-id copy with other content is kept and hidden, never offered.
+    describe('a redo copy sharing an applied layer id', () => {
+      const keptIn = (dir: string): string[] =>
+        fs.readdirSync(path.join(dir, 'ops')).filter(f => f.startsWith('redo.kept.'))
+
+      it('P1: different content is hidden from redo and kept in redo.kept; the rest of the stack works', () => {
+        const { manifestPath, dir, mine } = editedOnce()
+        working.setWord(manifestPath, wr('$1000', '$2000'))
+        working.undo(manifestPath) // redo: [B]
+        const b = loadRedoLayers(dir)[0]
+        pushRedoLayer(dir, { ...loadLayers(dir)[0], label: 'someone else' }) // same id as applied
+        const f = fresh(manifestPath)
+        expect(f.working.redoStack.map(l => l.id)).toEqual([b.id])
+        expect(keptIn(dir)).toHaveLength(1)
+        expect(loadRedoLayers(dir).map(l => l.id)).toEqual([b.id])
+        const reg = new WorkingRomRegistry(romRegistry)
+        expect(reg.redo(manifestPath)).toMatchObject({ status: 'ok', canRedo: false })
+        expect(loadLayers(dir).map(l => l.id)).toEqual([mine, b.id])
+        expect(reg.undo(manifestPath)).toMatchObject({ status: 'ok', canRedo: true })
+        expect(keptIn(dir)).toHaveLength(1)
+      })
+
+      it('P2: a CRLF copy of an applied layer on top of a real redo is removed and the layer below is redoable', () => {
+        const { manifestPath, dir, mine } = editedOnce()
+        working.setWord(manifestPath, wr('$1000', '$2000'))
+        working.undo(manifestPath)
+        const b = loadRedoLayers(dir)[0]
+        pushRedoLayer(dir, loadLayers(dir)[0])
+        const redo = path.join(dir, 'ops', 'redo')
+        const top = fs.readdirSync(redo).sort().pop() as string
+        const text = fs.readFileSync(path.join(redo, top), 'utf8')
+        fs.writeFileSync(
+          path.join(redo, top),
+          JSON.stringify(JSON.parse(text), null, 2).replace(/\n/g, '\r\n'),
+        )
+        const f = fresh(manifestPath)
+        expect(f.working.redoStack.map(l => l.id)).toEqual([b.id])
+        expect(keptIn(dir)).toEqual([])
+        expect(loadRedoLayers(dir).map(l => l.id)).toEqual([b.id])
+        expect(new WorkingRomRegistry(romRegistry).redo(manifestPath)).toMatchObject({
+          status: 'ok',
         })
-      }
-
-      const undone = working.undo(manifestPath)
-      fsFault.hook = null
-      expect(undone).toMatchObject({
-        status: 'io-error',
-        reason: expect.stringContaining('pulled'),
+        expect(loadLayers(dir).map(l => l.id)).toEqual([mine, b.id])
       })
 
-      expect(loadRedoLayers(dir).map(l => l.id)).toEqual([mine])
-      const r = working.get(manifestPath)
-      if (r.status !== 'ok') throw new Error('unreachable')
-      expect(r.working.stack.map(l => l.id)).toEqual([mine, 'pulled'])
-      expect(r.working.redoStack).toEqual([])
-      expect(working.editStack(manifestPath)).toMatchObject({ canRedo: false })
+      it.each(['unlinkSync', 'renameSync'])(
+        'a failed %s leaves the file, and memory still hides it; other redo layers stay',
+        hookCall => {
+          const { manifestPath, dir } = editedOnce()
+          working.setWord(manifestPath, wr('$1000', '$2000'))
+          working.undo(manifestPath)
+          const b = loadRedoLayers(dir)[0]
+          const copy = { ...loadLayers(dir)[0] }
+          pushRedoLayer(dir, hookCall === 'renameSync' ? { ...copy, label: 'other' } : copy)
+          const before = fs.readdirSync(path.join(dir, 'ops', 'redo')).length
+          fsFault.hook = (call, target) => {
+            if (call === hookCall && target.includes(`${path.sep}redo${path.sep}`))
+              throw new Error('locked')
+          }
+          const f = fresh(manifestPath)
+          fsFault.hook = null
+          expect(f.working.redoStack.map(l => l.id)).toEqual([b.id])
+          expect(fs.readdirSync(path.join(dir, 'ops', 'redo'))).toHaveLength(before)
+          expect(new WorkingRomRegistry(romRegistry).redo(manifestPath).status).toBe('ok')
+        },
+      )
     })
 
-    // append clears the redo stack in memory; if clearing it on disk then
-    // fails, the stamp has not moved, so only dropping it forces the check.
-    // The clock steps past RACY_MS first: inside that window every call
-    // compares anyway, which would hide a stamp that was kept.
-    it('an edit whose redo clear fails leaves memory agreeing with disk', () => {
-      const { manifestPath, dir, mine } = editedOnce()
-      working.undo(manifestPath)
-      vi.useFakeTimers({ toFake: ['Date'] })
-      vi.setSystemTime(Date.now() + 10_000)
-      working.get(manifestPath) // stamps the settled state
-      fsFault.hook = call => {
-        if (call === 'rmSync') throw new Error('locked')
+    it('a rename that fails once and then works: the edit succeeds (#1440 item 2)', () => {
+      const { manifestPath, dir } = editedOnce()
+      let failed = 0
+      fsFault.hook = (call, target) => {
+        if (call === 'renameSync' && isTmp(target) && failed++ === 0) throw busy()
       }
-
-      const r = working.setWord(manifestPath, {
-        romAddr: MARIO_RED_ADDR,
-        oldHex: '$391F',
-        newHex: '$7C00',
-      })
-      expect(r.status).toBe('io-error')
+      expect(working.setWord(manifestPath, wr('$1000', '$2000')).status).toBe('ok')
       fsFault.hook = null
-      // The clear comes first: a write that ran before it would leave a layer on disk.
-      expect(loadLayers(dir)).toHaveLength(0)
-
-      expect(loadRedoLayers(dir).map(l => l.id)).toEqual([mine])
-      expect(working.editStack(manifestPath)).toMatchObject({ status: 'ok', canRedo: true })
+      expect(failed).toBeGreaterThan(1)
+      expect(loadLayers(dir)).toHaveLength(2)
+      expect(tmpsIn(dir)).toEqual([])
     })
 
-    // The write that fails is the layer's own; the redo future must survive
-    // it, in memory and on disk (#634).
-    it('a setWord whose layer write fails after an undo keeps the redo, in memory and on disk', () => {
-      const { manifestPath, dir, mine } = editedOnce()
+    it('a commit rename that fails refuses the edit with redo intact in memory and on disk (#1440 item 1)', () => {
+      const { manifestPath, w, dir, mine } = editedOnce()
       working.undo(manifestPath)
       fsFault.hook = (call, target) => {
-        if (call === 'writeFileSync' && !inRedo(target)) throw new Error('disk full')
-      }
-      const r = working.setWord(manifestPath, {
-        romAddr: MARIO_RED_ADDR,
-        oldHex: '$391F',
-        newHex: '$7C00',
-      })
-      fsFault.hook = null
-      expect(r.status).toBe('io-error')
-      expect(loadLayers(dir)).toHaveLength(0)
-      expect(loadRedoLayers(dir).map(l => l.id)).toEqual([mine])
-      expect(working.editStack(manifestPath)).toMatchObject({ status: 'ok', canRedo: true })
-    })
-
-    const wr = (oldHex: string, newHex: string) => ({ romAddr: MARIO_RED_ADDR, oldHex, newHex })
-    const tmpsIn = (dir: string) =>
-      fs.readdirSync(path.join(dir, 'ops')).filter(f => f.endsWith('.tmp'))
-
-    // A rebuilt instance would strand every subscriber that makes no further request.
-    it('a layer write that fails after an undo keeps the held instance and its redo', () => {
-      const { manifestPath, w, mine } = editedOnce()
-      working.undo(manifestPath)
-      fsFault.hook = (call, target) => {
-        if (call === 'writeFileSync' && !inRedo(target)) throw new Error('disk full')
+        if (call === 'renameSync' && isTmp(target)) throw new Error('locked')
       }
       expect(working.setWord(manifestPath, wr('$391F', '$2000')).status).toBe('io-error')
       fsFault.hook = null
+
+      expect(loadLayers(dir)).toEqual([])
+      expect(loadRedoLayers(dir).map(l => l.id)).toEqual([mine])
+      expect(asidesIn(dir)).toEqual([])
+      expect(tmpsIn(dir)).toEqual([])
       const r = working.get(manifestPath)
       if (r.status !== 'ok') throw new Error('unreachable')
       expect(r.working).toBe(w)
       expect(w.redoStack.map(l => l.id)).toEqual([mine])
+      expect(working.editStack(manifestPath)).toMatchObject({ canRedo: true })
     })
 
-    // The held-instance checks below read the registry's own copy, not editStack(),
-    // which rebuilds from disk and would hide a redo that was never restored in memory.
-    // A recursive clear that deletes one redo file and then throws: the held copy
-    // briefly has both layers, disk one. The dropped stamp makes the next get() rebuild from disk.
-    it('a redo clear that deletes one file before it throws reconciles on the next access', () => {
+    // append clears the redo stack in memory; if setting it aside on disk then
+    // fails, the stamp has not moved, so only dropping it forces the check.
+    // The clock steps past RACY_MS first: inside that window every call
+    // compares anyway, which would hide a stamp that was kept.
+    it('an edit whose redo aside rename throws is refused: redo intact, no layer written (#666)', () => {
+      const { manifestPath, w, dir, mine } = editedOnce()
+      working.undo(manifestPath)
+      vi.useFakeTimers({ toFake: ['Date'] })
+      vi.setSystemTime(Date.now() + 10_000)
+      working.get(manifestPath) // stamps the settled state
+      fsFault.hook = (call, target) => {
+        if (call === 'renameSync' && target.endsWith(`${path.sep}redo`)) throw new Error('locked')
+      }
+
+      expect(working.setWord(manifestPath, wr('$391F', '$7C00')).status).toBe('io-error')
+      fsFault.hook = null
+
+      expect(loadLayers(dir)).toHaveLength(0)
+      expect(tmpsIn(dir)).toEqual([])
+      expect(loadRedoLayers(dir).map(l => l.id)).toEqual([mine])
+      const r = working.get(manifestPath)
+      if (r.status !== 'ok') throw new Error('unreachable')
+      expect(r.working).toBe(w)
+      expect(w.redoStack.map(l => l.id)).toEqual([mine])
+      expect(working.editStack(manifestPath)).toMatchObject({ status: 'ok', canRedo: true })
+    })
+
+    // Develop: the recursive clear removed one file before it threw, stranding
+    // half the history and refusing the edit. Now the delete is after the commit.
+    it('an aside delete that throws after the commit keeps the edit; the stray aside is ignored, then swept (#666)', () => {
       const { manifestPath, dir } = editedOnce()
       working.setWord(manifestPath, wr('$1000', '$2000'))
       working.undo(manifestPath)
       working.undo(manifestPath)
       fsFault.hook = (call, target) => {
-        if (call !== 'rmSync' || !inRedo(`${target}${path.sep}`)) return
-        fs.unlinkSync(path.join(target, '0001.json'))
+        if (call !== 'rmSync' || !target.includes('redo.dead')) return
+        fs.unlinkSync(path.join(target, '0001.json')) // part of the delete lands
         throw new Error('locked')
       }
-      expect(working.setWord(manifestPath, wr('$391F', '$3000')).status).toBe('io-error')
+      expect(working.setWord(manifestPath, wr('$391F', '$3000')).status).toBe('ok')
       fsFault.hook = null
 
-      expect(loadLayers(dir)).toHaveLength(0)
-      expect(tmpsIn(dir)).toEqual([])
-      expect(loadRedoLayers(dir)).toHaveLength(1)
-      expect(working.editStack(manifestPath)).toMatchObject({ status: 'ok', canRedo: true })
-      const r = working.get(manifestPath)
-      if (r.status !== 'ok') throw new Error('unreachable')
-      expect(r.working.redoStack).toHaveLength(1)
-      // The survivor is the later layer; its `old` no longer matches the bytes below it, so redo refuses.
-      expect(working.redo(manifestPath)).toMatchObject({ status: 'stale' })
+      expect(loadLayers(dir).map(l => ('ops' in l ? l.ops[0]?.new : undefined))).toEqual(['$3000'])
+      expect(loadRedoLayers(dir)).toEqual([])
+      expect(asidesIn(dir)).toEqual([]) // renamed to redo.dead first, so it never looks live
+      expect(deadIn(dir)).toHaveLength(1)
+      expect(opsStamp(dir).key).not.toContain('redo.')
+      expect(working.editStack(manifestPath)).toMatchObject({ status: 'ok', canRedo: false })
+      const f = fresh(manifestPath) // a project open finishes the delete
+      expect(f.working.stack).toHaveLength(1)
+      expect(f.working.redoStack).toEqual([])
+      expect(deadIn(dir)).toEqual([])
     })
 
-    it('a redo clear that throws keeps the held instance and its redo', () => {
+    it('a leftover aside from an older build neither blocks the next edit nor is read as redo, and is kept', () => {
+      const { manifestPath, dir } = editedOnce()
+      working.undo(manifestPath)
+      const old = path.join(ops(dir), 'redo.gone.0099-1-abc')
+      fs.mkdirSync(old)
+      fs.writeFileSync(path.join(old, '0000.json'), '{"id":"ghost","label":"ghost","ops":[]}')
+      expect(fresh(manifestPath).working.redoStack).toHaveLength(1)
+      expect(asidesIn(dir)).toEqual(['redo.gone.0099-1-abc']) // unproven: kept, never deleted
+      expect(working.setWord(manifestPath, wr('$391F', '$2000')).status).toBe('ok')
+      expect(fs.existsSync(path.join(old, '0000.json'))).toBe(true)
+    })
+
+    // Rule v2: the commit fails AND the aside cannot be put back. The aside is
+    // the only copy of the redo history; it is kept, hidden, never restored on open.
+    it('a commit failure whose aside restore also fails: the edit is refused and the aside is kept hidden', () => {
+      const { manifestPath, w, dir, mine } = editedOnce()
+      working.undo(manifestPath)
+      vi.useFakeTimers({ toFake: ['Date'] })
+      vi.setSystemTime(Date.now() + 10_000)
+      working.get(manifestPath) // stamps the settled state
+      fsFault.hook = (call, target) => {
+        if (call === 'renameSync' && (isTmp(target) || aside(target))) throw new Error('locked')
+      }
+
+      const r = working.setWord(manifestPath, wr('$391F', '$2000'))
+      fsFault.hook = null
+
+      expect(r.status).toBe('io-error')
+      expect(asidesIn(dir)).toHaveLength(1)
+      expect(loadRedoLayers(dir)).toEqual([])
+      expect(w.redoStack).toEqual([]) // memory must not claim a redo the disk hides
+
+      const got = fresh(manifestPath)
+      expect(got.working.redoStack).toEqual([])
+      expect(got.working.stack).toEqual([])
+      expect(asidesIn(dir)).toHaveLength(1) // kept: open never restores or deletes it
+      expect(loadRedoLayers(dir)).toEqual([])
+      expect(
+        JSON.parse(fs.readFileSync(path.join(ops(dir), asidesIn(dir)[0], '0000.json'), 'utf8')).id,
+      ).toBe(mine)
+    })
+
+    // W1: restore failed, then another edit Y committed with no aside to set aside.
+    it('W1: after a failed restore, edit Y commits; the next open keeps the aside hidden and Y intact', () => {
+      const { manifestPath, dir, mine } = editedOnce()
+      working.undo(manifestPath)
+      fsFault.hook = (call, target) => {
+        if (call === 'renameSync' && (isTmp(target) || aside(target))) throw new Error('locked')
+      }
+      expect(working.setWord(manifestPath, wr('$391F', '$2000')).status).toBe('io-error')
+      fsFault.hook = null
+      expect(working.setWord(manifestPath, wr('$391F', '$3000')).status).toBe('ok')
+
+      const f = fresh(manifestPath)
+      expect(f.working.stack.map(l => ('ops' in l ? l.ops[0]?.new : undefined))).toEqual(['$3000'])
+      expect(f.working.redoStack).toEqual([]) // not resurrected
+      expect(asidesIn(dir)).toHaveLength(1)
+      expect(loadRedoLayers(dir)).toEqual([])
+      expect(
+        JSON.parse(fs.readFileSync(path.join(ops(dir), asidesIn(dir)[0], '0000.json'), 'utf8')).id,
+      ).toBe(mine)
+    })
+
+    // W2: X committed with a failed drop (aside A names X), X undone, then edit Y.
+    // Driven through the store so no open sweeps between the steps.
+    it('W2: aside of X survives X being undone and a new edit Y; never restored, stack intact', () => {
+      const { manifestPath, dir, mine } = editedOnce()
+      const x = mine // X: the committed layer A names
+      const a = path.join(ops(dir), `redo.gone.${x}-${process.pid}-0000abc`)
+      fs.mkdirSync(a)
+      fs.writeFileSync(path.join(a, '0000.json'), JSON.stringify(aLayer('old-redo', '$391F', '$7')))
+      moveLayerToRedo(dir, x) // X undone: A is provable only through the redo copy
+      const y = stageLayer(dir, aLayer('Y', '$391F', '$4000'))
+      setRedoAside(dir, 'Y') // redo (X) goes to aside B
+      commitLayer(y)
+
+      const f = fresh(manifestPath)
+      expect(f.working.stack.map(l => l.id)).toEqual(['Y'])
+      expect(f.working.redoStack).toEqual([])
+      expect(loadRedoLayers(dir)).toEqual([])
+      expect(fs.existsSync(path.join(a, '0000.json'))).toBe(true) // A: unproven now, kept, hidden
+      expect(asidesIn(dir)).toEqual([path.basename(a)]) // B (Y committed) was dropped
+    })
+
+    // The process dies after the aside rename, before the commit.
+    it('a crash after the aside and before the commit: reopening keeps the aside hidden, removes our temp', () => {
+      const { manifestPath, dir, mine } = editedOnce()
+      working.undo(manifestPath)
+      const staged = stageLayer(dir, aLayer('never', '$391F', '$2000'))
+      setRedoAside(dir, 'never') // dead here: temp written, redo set aside, nothing committed
+
+      const f = fresh(manifestPath)
+      expect(f.working.redoStack).toEqual([])
+      expect(f.working.stack).toEqual([])
+      expect(asidesIn(dir)).toHaveLength(1) // hidden, not lost
+      expect(
+        JSON.parse(fs.readFileSync(path.join(ops(dir), asidesIn(dir)[0], '0000.json'), 'utf8')).id,
+      ).toBe(mine)
+      expect(tmpsIn(dir)).toEqual([])
+      expect(fs.existsSync(staged.tmp)).toBe(false)
+    })
+
+    // The edit committed and the process died before the aside delete.
+    it('a crash after the commit and before the aside delete: reopening drops the aside', () => {
+      const { manifestPath, dir } = editedOnce()
+      working.undo(manifestPath)
+      const staged = stageLayer(dir, aLayer('done', '$391F', '$2000'))
+      setRedoAside(dir, 'done')
+      commitLayer(staged)
+
+      const f = fresh(manifestPath)
+      expect(f.working.stack.map(l => l.id)).toEqual(['done'])
+      expect(f.working.redoStack).toEqual([])
+      expect(asidesIn(dir)).toEqual([])
+      expect(deadIn(dir)).toEqual([])
+    })
+
+    // F3: a damaged applied layer must not cost the redo copy of it.
+    it('a damaged applied layer leaves the area unreadable and its redo copy on disk', () => {
+      const { manifestPath, dir, mine } = editedOnce()
+      pushRedoLayer(dir, loadLayers(dir)[0]) // the same layer in both areas
+      // Parses and names its id, but is not a layer: the open must refuse it.
+      fs.writeFileSync(path.join(ops(dir), '0000.json'), JSON.stringify({ id: mine, label: 'x' }))
+
+      const f = new WorkingRomRegistry(romRegistry).get(manifestPath)
+      expect(f.status).not.toBe('ok')
+      const copy = path.join(ops(dir), 'redo', '0000.json')
+      expect(fs.existsSync(copy)).toBe(true)
+      expect(loadRedoLayers(dir).map(l => l.id)).toEqual([mine])
+    })
+
+    // F6: no history, no rename.
+    it('an edit with an empty redo folder renames nothing aside', () => {
+      const { manifestPath, dir } = editedOnce()
+      fs.mkdirSync(path.join(ops(dir), 'redo'), { recursive: true })
+      const renames: string[] = []
+      fsFault.hook = (call, target) => {
+        if (call === 'renameSync') renames.push(target)
+      }
+      expect(working.setWord(manifestPath, wr('$1000', '$2000')).status).toBe('ok')
+      fsFault.hook = null
+      expect(renames.filter(t => !isTmp(t))).toEqual([])
+      expect(fs.existsSync(path.join(ops(dir), 'redo'))).toBe(true)
+    })
+
+    // A hand-made file next to the folders is not ours.
+    it('opening leaves a file named like an aside but not generated by one', () => {
+      const { manifestPath, dir } = editedOnce()
+      fs.writeFileSync(path.join(ops(dir), 'redo.gone-notes.txt'), 'mine')
+      fresh(manifestPath)
+      expect(fs.existsSync(path.join(ops(dir), 'redo.gone-notes.txt'))).toBe(true)
+    })
+
+    // #1440 item 5. On develop a write that dies part-way leaves NNNN.json.tmp.
+    it('a failed staged write leaves no temp file', () => {
+      const { manifestPath, dir } = editedOnce()
+      fsFault.hook = (call, target) => {
+        if (call === 'writeFileSync' && isTmp(target)) {
+          fsFault.hook = null
+          fs.writeFileSync(target, '{"half":', 'utf8')
+          throw new Error('disk full')
+        }
+        if (call === 'writeSync') throw new Error('disk full')
+      }
+      expect(working.setWord(manifestPath, wr('$1000', '$2000')).status).toBe('io-error')
+      fsFault.hook = null
+      expect(tmpsIn(dir)).toEqual([])
+      expect(loadLayers(dir)).toHaveLength(1)
+    })
+
+    // #225: the area still loads when the write dies between write and rename.
+    it('a failure between the staged write and the rename leaves the area loadable', () => {
+      const { manifestPath, dir, mine } = editedOnce()
+      fsFault.hook = (call, target) => {
+        if (call === 'renameSync' && isTmp(target)) throw new Error('power cut')
+      }
+      expect(working.setWord(manifestPath, wr('$1000', '$2000')).status).toBe('io-error')
+      fsFault.hook = null
+      expect(loadLayers(dir).map(l => l.id)).toEqual([mine])
+      expect(fresh(manifestPath).working.stack.map(l => l.id)).toEqual([mine])
+    })
+
+    // #1440 item 6. A failed directory read must not look like "no layers":
+    // develop's existsSync does exactly that, and the next layer took 0000.
+    it.each(['EACCES', 'EPERM', 'ENOTDIR', 'EIO'])(
+      'a folder read error %s refuses the edit and leaves layer 0 untouched',
+      code => {
+        const { manifestPath, w, dir } = editedOnce()
+        const file0 = path.join(ops(dir), '0000.json')
+        const before = fs.readFileSync(file0, 'utf8')
+        let armed = false
+        fsFault.hook = (call, target) => {
+          if (call === 'mkdirSync' && target === ops(dir)) armed = true
+          if (!armed) return
+          // What existsSync reports for a folder it cannot read.
+          if (call === 'existsSync' && target === ops(dir)) return { value: false }
+          if (call === 'readdirSync' && target === ops(dir)) {
+            throw Object.assign(new Error('permission denied'), { code })
+          }
+        }
+        const r = working.setWord(manifestPath, wr('$1000', '$2000'))
+        fsFault.hook = null
+
+        expect(r).toMatchObject({
+          status: 'io-error',
+          reason: expect.stringContaining('permission'),
+        })
+        expect(fs.readFileSync(file0, 'utf8')).toBe(before)
+        expect(tmpsIn(dir)).toEqual([])
+        expect(w.stack).toHaveLength(1)
+      },
+    )
+
+    // A held instance would hide a redo that was never restored in memory;
+    // the checks below read the registry's own copy, not editStack().
+    it('a layer write that fails after an undo keeps the held instance and its redo', () => {
       const { manifestPath, w, mine } = editedOnce()
       working.undo(manifestPath)
       fsFault.hook = call => {
-        if (call === 'rmSync') throw new Error('locked')
+        if (call === 'writeSync') throw new Error('disk full')
       }
       expect(working.setWord(manifestPath, wr('$391F', '$2000')).status).toBe('io-error')
       fsFault.hook = null
@@ -870,19 +1240,17 @@ describe('WorkingRomRegistry', () => {
       expect(w.redoStack.map(l => l.id)).toEqual([mine])
     })
 
-    it('a rename that fails after the clear keeps the held instance with an empty redo', () => {
-      const { manifestPath, w, dir } = editedOnce()
+    it('a setWord whose layer write fails after an undo keeps the redo, in memory and on disk', () => {
+      const { manifestPath, dir, mine } = editedOnce()
       working.undo(manifestPath)
       fsFault.hook = call => {
-        if (call === 'renameSync') throw new Error('locked')
+        if (call === 'writeSync') throw new Error('disk full')
       }
-      expect(working.setWord(manifestPath, wr('$391F', '$2000')).status).toBe('io-error')
+      expect(working.setWord(manifestPath, wr('$391F', '$7C00')).status).toBe('io-error')
       fsFault.hook = null
-      const r = working.get(manifestPath)
-      if (r.status !== 'ok') throw new Error('unreachable')
-      expect(r.working).toBe(w)
-      expect(w.redoStack).toEqual([])
-      expect(loadRedoLayers(dir)).toEqual([])
+      expect(loadLayers(dir)).toHaveLength(0)
+      expect(loadRedoLayers(dir).map(l => l.id)).toEqual([mine])
+      expect(working.editStack(manifestPath)).toMatchObject({ status: 'ok', canRedo: true })
     })
 
     it('a rename that fails pops the failed edit from the held copy', () => {
@@ -905,14 +1273,15 @@ describe('WorkingRomRegistry', () => {
       fsFault.hook = null
       expect(r).toMatchObject({ status: 'io-error', reason: 'locked' })
       expect(w.stack).toHaveLength(1)
-      // The stranded temp is not a layer: not loaded, and the next edit overwrites it.
+      // The stranded temp is not a layer: not loaded, and the next edit replaces it.
       expect(tmpsIn(dir)).toHaveLength(1)
       expect(loadLayers(dir)).toHaveLength(1)
       expect(working.setWord(manifestPath, wr('$1000', '$3000')).status).toBe('ok')
-      expect(loadLayers(dir).map(l => l.ops?.[0]?.new)).toEqual(['$1000', '$3000'])
-      const f = new WorkingRomRegistry(romRegistry).get(manifestPath)
-      if (f.status !== 'ok') throw new Error('unreachable')
-      expect(f.working.stack).toHaveLength(2)
+      expect(loadLayers(dir).map(l => ('ops' in l ? l.ops[0]?.new : undefined))).toEqual([
+        '$1000',
+        '$3000',
+      ])
+      expect(fresh(manifestPath).working.stack).toHaveLength(2)
     })
 
     it('a stranded temp from a failed rename is invisible to a fresh open', () => {
@@ -922,46 +1291,9 @@ describe('WorkingRomRegistry', () => {
       }
       working.setWord(manifestPath, wr('$1000', '$2000'))
       fsFault.hook = null
-      expect(tmpsIn(dir)).toEqual(['0001.json.tmp'])
-      expect(fs.readdirSync(path.join(dir, 'ops')).filter(f => f === '0001.json')).toEqual([])
-      const f = new WorkingRomRegistry(romRegistry).get(manifestPath)
-      if (f.status !== 'ok') throw new Error('unreachable')
-      expect(f.working.stack).toHaveLength(1)
-    })
-
-    it('a redo that dies mid-write leaves no partial layer file under its final name', () => {
-      const { manifestPath, dir, mine } = editedOnce()
-      working.undo(manifestPath)
-      fsFault.hook = (call, target) => {
-        if (call !== 'writeFileSync' || inRedo(target)) return
-        fsFault.hook = null
-        fs.writeFileSync(target, '{"half":', 'utf8')
-        throw new Error('power cut')
-      }
-      expect(working.redo(manifestPath).status).toBe('io-error')
-      fsFault.hook = null
-      expect(() => loadLayers(dir)).not.toThrow()
-      expect(loadLayers(dir)).toEqual([])
-      expect(loadRedoLayers(dir).map(l => l.id)).toEqual([mine])
-    })
-
-    it('a rename that fails after the redo clear leaves no layer and no temp, memory agreeing', () => {
-      const { manifestPath, dir } = editedOnce()
-      working.undo(manifestPath)
-      fsFault.hook = call => {
-        if (call === 'renameSync') throw new Error('locked')
-      }
-      const r = working.setWord(manifestPath, {
-        romAddr: MARIO_RED_ADDR,
-        oldHex: '$391F',
-        newHex: '$7C00',
-      })
-      fsFault.hook = null
-      expect(r.status).toBe('io-error')
-      expect(fs.readdirSync(path.join(dir, 'ops')).filter(f => f.endsWith('.json'))).toEqual([])
-      expect(fs.readdirSync(path.join(dir, 'ops')).filter(f => f.includes('.tmp'))).toEqual([])
-      expect(loadRedoLayers(dir)).toEqual([])
-      expect(working.editStack(manifestPath)).toMatchObject({ status: 'ok', canRedo: false })
+      expect(tmpsIn(dir)).toEqual([`0001.json.${process.pid}.tmp`])
+      expect(fs.readdirSync(ops(dir)).filter(f => f === '0001.json')).toEqual([])
+      expect(fresh(manifestPath).working.stack).toHaveLength(1)
     })
 
     it('a setWord whose layer write fails pops it from the held working copy', () => {
@@ -970,7 +1302,7 @@ describe('WorkingRomRegistry', () => {
       if (got.status !== 'ok') throw new Error('unreachable')
       const held = got.working // a later get() would reload from disk and hide a leak
       fsFault.hook = call => {
-        if (call === 'writeFileSync') throw new Error('disk full')
+        if (call === 'writeSync') throw new Error('disk full')
       }
       const r = working.setWord(manifestPath, {
         romAddr: MARIO_RED_ADDR,
