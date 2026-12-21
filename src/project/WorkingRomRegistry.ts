@@ -488,11 +488,16 @@ export class WorkingRomRegistry {
     directory: string,
     before: OpsStamp | undefined,
     delta: OwnDelta,
-    contentIntact: boolean,
+    contentIntact: () => boolean,
   ): void {
     try {
       const takenAt = Date.now()
+      // The snapshot FIRST, then the byte check: a rewrite after the snapshot has a
+      // ctime later than `own` and fails the trust test; one before it is caught
+      // by the check. Checked the other way round, a rewrite landing between the
+      // two is recorded as ours.
       const after = opsStamp(directory)
+      const intact = contentIntact()
       const applied = diffEntries(before?.applied ?? [], after.applied)
       const redo = diffEntries(before?.redo ?? [], after.redo)
       const owned =
@@ -513,7 +518,7 @@ export class WorkingRomRegistry {
               tail(missing(after.redo, before.redo)[0])
             : tail(missing(before.redo, after.redo)[0]) ===
               tail(missing(after.applied, before.applied)[0])))
-      if (owned && moved && contentIntact)
+      if (owned && moved && intact)
         this.stamps.set(manifestPath, { key: after.key, takenAt, own: after.newest })
       else this.stamps.delete(manifestPath)
     } catch {
@@ -648,7 +653,7 @@ export class WorkingRomRegistry {
           redoAdded: 0,
           redoRemoved: before?.redo.length ?? 0,
         },
-        committedHolds(staged),
+        () => committedHolds(staged),
       )
       return null
     } catch (err) {
@@ -770,7 +775,7 @@ export class WorkingRomRegistry {
       project.directory,
       before,
       { appliedAdded: 0, appliedRemoved: 1, redoAdded: 1, redoRemoved: 0, moves: 'toRedo' },
-      leaving !== undefined && leaving === topLayerText(project.directory, 'redo'),
+      () => leaving !== undefined && leaving === topLayerText(project.directory, 'redo'),
     )
     return { status: 'ok', ...stateOf(working) }
   }
@@ -810,7 +815,7 @@ export class WorkingRomRegistry {
       project.directory,
       before,
       { appliedAdded: 1, appliedRemoved: 0, redoAdded: 0, redoRemoved: 1, moves: 'toApplied' },
-      leaving !== undefined && leaving === topLayerText(project.directory, 'applied'),
+      () => leaving !== undefined && leaving === topLayerText(project.directory, 'applied'),
     )
     return { status: 'ok', ...stateOf(working) }
   }

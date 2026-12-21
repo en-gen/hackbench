@@ -669,3 +669,110 @@ describe('#1442 a rewrite between our commit and our stamp is picked up', () => 
     expect(word(manifestPath)).toBe(0x7c00)
   })
 })
+
+/** CodeRabbit follow-up: a rewrite landing right AFTER the byte check must not be recorded as ours. */
+describe('#1442 a rewrite right after the content check is picked up', () => {
+  const spinMs = (ms: number): void => {
+    const end = Date.now() + ms
+    while (Date.now() < end) {
+      // wait
+    }
+  }
+  const word = (m: string): number => {
+    const r = working.get(m)
+    if (r.status !== 'ok') throw new Error(r.status)
+    const off = loromToOffset(MARIO_RED_ADDR, r.working.baseBytes().length, false) as number
+    return r.working.bytes()[off] | (r.working.bytes()[off + 1] << 8)
+  }
+  const SAME = (t: string): string => t.replace('"new":"$1000"', '"new":"$7C00"')
+  const BIGGER = (t: string): string => t.replace('"new":"$1000"', '"new":"$7C00" ') + '\n\n'
+  const pinned = new Date('2026-01-01T00:00:00Z')
+
+  /**
+   * Rewrites `file` on the first wrapped fs call after the read that checks
+   * it (the byte check), or, when our code makes no further call, as soon as
+   * the operation returns: both are "right after the check". The mtime is
+   * put back so only ctime shows it.
+   */
+  function rewriteAfterCheck(
+    file: string,
+    change: (t: string) => string,
+    renamed: RegExp,
+  ): { finish: () => void } {
+    let armed = false
+    let checked = false
+    let done = false
+    const rewrite = (): void => {
+      done = true
+      fsLog.hook = null
+      spinMs(30) // a ctime clock is coarse: land on a later tick
+      fs.writeFileSync(file, change(fs.readFileSync(file, 'utf8')))
+      fs.utimesSync(file, pinned, pinned)
+    }
+    fsLog.hook = (call, target) => {
+      if (done) return
+      if (call === 'renameSync' && renamed.test(target)) armed = true
+      else if (armed && checked) rewrite()
+      else if (armed && call === 'readFileSync' && target === file.replace(/\\/g, '/'))
+        checked = true
+    }
+    return {
+      finish: () => {
+        if (!done) rewrite()
+        fsLog.hook = null
+      },
+    }
+  }
+
+  it.each([
+    ['same size', SAME],
+    ['different size', BIGGER],
+  ])('edit, file rewritten (%s)', (_n, change) => {
+    const { manifestPath, dir } = makeProject()
+    const file = path.join(dir, 'ops', '0000.json')
+    const probe = rewriteAfterCheck(file, change, /\.tmp$/)
+    expect(setRed(manifestPath, '$391F', '$1000').status).toBe('ok')
+    probe.finish()
+    expect(word(manifestPath)).toBe(0x7c00)
+  })
+
+  it.each([
+    ['same size', SAME],
+    ['different size', BIGGER],
+  ])('undo, moved file rewritten (%s)', (_n, change) => {
+    const { manifestPath, dir } = makeProject()
+    setRed(manifestPath, '$391F', '$1000')
+    fs.utimesSync(path.join(dir, 'ops', '0000.json'), pinned, pinned)
+    spinMs(2500) // past the racy window: the stamp before the undo is trusted
+    working.get(manifestPath)
+    const probe = rewriteAfterCheck(
+      path.join(dir, 'ops', 'redo', '0000.json'),
+      change,
+      /\/ops\/0000\.json$/,
+    )
+    expect(working.undo(manifestPath).status).toBe('ok')
+    probe.finish()
+    working.redo(manifestPath) // applies what is on disk now
+    expect(word(manifestPath)).toBe(0x7c00)
+  })
+
+  it.each([
+    ['same size', SAME],
+    ['different size', BIGGER],
+  ])('redo, moved file rewritten (%s)', (_n, change) => {
+    const { manifestPath, dir } = makeProject()
+    setRed(manifestPath, '$391F', '$1000')
+    working.undo(manifestPath)
+    fs.utimesSync(path.join(dir, 'ops', 'redo', '0000.json'), pinned, pinned)
+    spinMs(2500)
+    working.get(manifestPath)
+    const probe = rewriteAfterCheck(
+      path.join(dir, 'ops', '0000.json'),
+      change,
+      /\/ops\/redo\/0000\.json$/,
+    )
+    expect(working.redo(manifestPath).status).toBe('ok')
+    probe.finish()
+    expect(word(manifestPath)).toBe(0x7c00)
+  })
+})
