@@ -645,11 +645,12 @@ function keepRedoCopy(projectDirectory: string, file: string): boolean {
  * left in place. Best effort per file; nothing is ever deleted without proof.
  *
  * Both sides are compared as `reads` holds them: the applied layers the caller
- * already loaded for its replay, and each redo file once. Nothing is parsed a
- * second time, and an applied file a pull rewrites after that read cannot make
- * a copy of the OLD content look different (or a copy of the new look the
- * same): the proof is about what the caller replayed. The delete or move still
- * acts on the path as it is now.
+ * already loaded for its replay, and each redo file once, so a normal read
+ * parses nothing twice. A copy is deleted only when it equals that read AND a
+ * fresh parse of the applied file now (parsed only for a copy that already
+ * equals the read, which is rare): an applied file a pull rewrote after the
+ * read would otherwise make the copy the last one of the old content. Any
+ * other copy is moved to `redo.kept.*`.
  */
 export function dropRedoDuplicates(
   projectDirectory: string,
@@ -661,12 +662,15 @@ export function dropRedoDuplicates(
   const redoFiles = layerFiles(redo)
   if (redoFiles.length === 0 || appliedIds.size === 0) return hidden
   const applied = opsDir(projectDirectory)
-  const appliedLayers = new Map<string, Record<string, unknown>[]>()
+  const appliedLayers = new Map<string, { file: string; layer: Record<string, unknown> }[]>()
   for (const f of layerFiles(applied)) {
     const parsed = reads.object(path.join(applied, f))
     const id = parsed?.id
     if (parsed === undefined || typeof id !== 'string' || !appliedIds.has(id)) continue
-    appliedLayers.set(id, [...(appliedLayers.get(id) ?? []), parsed])
+    appliedLayers.set(id, [
+      ...(appliedLayers.get(id) ?? []),
+      { file: path.join(applied, f), layer: parsed },
+    ])
   }
   for (const f of redoFiles) {
     const file = path.join(redo, f)
@@ -674,7 +678,15 @@ export function dropRedoDuplicates(
     const id = parsed?.id
     if (parsed === undefined || typeof id !== 'string' || !appliedIds.has(id)) continue
     hidden.add(id)
-    if (appliedLayers.get(id)?.some(l => provenSame(l, parsed))) {
+    // Equal to what was read AND to the applied file as it is now: a pull that
+    // rewrote the applied file since the read would otherwise leave this copy
+    // as the last one of the old content, and it is deleted.
+    const same = appliedLayers
+      .get(id)
+      ?.some(
+        a => provenSame(a.layer, parsed) && provenSame(new LayerReads().object(a.file), parsed),
+      )
+    if (same) {
       try {
         fs.unlinkSync(file)
       } catch {

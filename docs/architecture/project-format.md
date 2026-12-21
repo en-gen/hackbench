@@ -168,10 +168,12 @@ different layer id if the project already holds that id.
 
 A slow read (the stamp moved) reads and parses each layer file once. One
 `LayerReads` carries the content through the sweep's proof, the replay load and
-the duplicate check, and the duplicate check compares against that content, not
-the file as it is a moment later: an applied layer a pull rewrites after the
-read cannot make a differing redo copy look the same (or the reverse). The
-delete or move itself still acts on the path as it is now. A `get` that finds
+the duplicate check. A redo copy of an applied layer is deleted only when it
+equals that read AND a fresh parse of the applied file now (parsed only for a
+copy that already equals the read): an applied layer a pull rewrote after the
+read would otherwise leave the copy as the last one of the old content. Any
+other copy goes to `redo.kept.*`. A failed read is as final as a good one
+within one `LayerReads`. A `get` that finds
 the copy differs replays the read it just made instead of reading again.
 
 An edit whose bytes all equal the current ones (after the op's mask, or for a
@@ -180,11 +182,14 @@ redo aside, redo kept (#1441). A stale `old` is still refused first.
 
 After the app's own edit, undo or redo the stored stamp is re-taken from the
 disk (not predicted), and only when the files that moved are exactly the ones
-that write moved; anything else (a pull landing in the same moment) drops the
-stamp and the next read re-reads. That stamp is trusted while no file's mtime
-or ctime is later than it, so the next `get` costs stats only. Residual window:
-a same-size, mtime-preserving rewrite by another process in the same clock tick
-as our write (a few ms of ctime granularity on Linux).
+that write moved (for undo and redo, the file that arrives has the size and
+mtime of the one that left); anything else (a pull landing in the same moment)
+drops the stamp and the next read re-reads. The stamp taken before the write
+must itself pass the test `get` applies, or it is dropped. A stamp of ours is
+trusted while no file's mtime or ctime is later than it, so the next `get`
+costs stats only. Residual window: a same-size, mtime-preserving rewrite by
+another process in the same clock tick as the operation's own `get` (ctime is
+coarse on Linux, a few ms).
 
 Evidence scope: unit tests with injected failures (a mocked `fs` throwing at
 chosen calls), temp directories, one machine, Windows. A real power cut, a different

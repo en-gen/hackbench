@@ -86,6 +86,17 @@ interface Stamp {
 }
 
 /**
+ * Whether disk state `now` may be taken as the one `seen` verified, without
+ * reading: the key is unchanged AND no file is newer than the window the
+ * stamp can vouch for (older than the racy window before it was taken, or no
+ * later than the write that took it).
+ */
+function trusts(seen: Stamp, now: OpsStamp): boolean {
+  if (seen.key !== now.key) return false
+  return now.newest < seen.takenAt - RACY_MS || (seen.own !== undefined && now.newest <= seen.own)
+}
+
+/**
  * What a write of ours changes in the two areas, as file counts: an edit adds
  * one applied file and removes every redo file, undo moves one applied file to
  * redo, redo the reverse.
@@ -95,6 +106,8 @@ interface OwnDelta {
   appliedRemoved: number
   redoAdded: number
   redoRemoved: number
+  /** Undo and redo move ONE file: it must arrive with the size and mtime it left with. */
+  moves?: 'toRedo' | 'toApplied'
 }
 
 const diffEntries = (
@@ -446,7 +459,10 @@ export class WorkingRomRegistry {
     const seen = this.stamps.get(manifestPath)
     try {
       const now = opsStamp(directory)
-      return seen && seen.key === now.key ? now : undefined
+      // The same test get() applies, not just an equal key: a same-size,
+      // mtime-preserving rewrite in the gap since get() leaves the key alone
+      // and moves only ctime, and stamping after our write would vouch for it.
+      return seen && trusts(seen, now) ? now : undefined
     } catch {
       return undefined
     }
@@ -457,9 +473,11 @@ export class WorkingRomRegistry {
    * the stamp is taken only when the files that moved are exactly the ones
    * this write moved (`delta`), so a layer a pull dropped in between does not
    * get stamped as seen. Anything else, or no verified stamp before the write,
-   * drops the stamp and the next get() re-reads, as it always did. Residual
+   * drops the stamp and the next get() re-reads, as it always did. The stamp
+   * before the write must itself pass get()'s trust test (verifiedStamp), so a
+   * rewrite since get() that moved only ctime is not vouched for. Residual
    * window: a same-size, mtime-preserving rewrite by someone else in the same
-   * clock tick as this write; on Linux ctime is coarse (a few ms).
+   * clock tick as the op's own get() (ctime is coarse, a few ms on Linux).
    */
   private stampOwnWrite(
     manifestPath: string,
@@ -478,7 +496,20 @@ export class WorkingRomRegistry {
         applied.removed === delta.appliedRemoved &&
         redo.added === delta.redoAdded &&
         redo.removed === delta.redoRemoved
-      if (owned) this.stamps.set(manifestPath, { key: after.key, takenAt, own: after.newest })
+      // A rename keeps size and mtime, so a different file in its place is not our move.
+      const tail = (e: string | undefined): string | undefined => e?.slice(e.indexOf(':'))
+      const missing = (a: readonly string[], b: readonly string[]): string[] =>
+        a.filter(e => !b.includes(e))
+      const moved =
+        !delta.moves ||
+        (before !== undefined &&
+          (delta.moves === 'toRedo'
+            ? tail(missing(before.applied, after.applied)[0]) ===
+              tail(missing(after.redo, before.redo)[0])
+            : tail(missing(before.redo, after.redo)[0]) ===
+              tail(missing(after.applied, before.applied)[0])))
+      if (owned && moved)
+        this.stamps.set(manifestPath, { key: after.key, takenAt, own: after.newest })
       else this.stamps.delete(manifestPath)
     } catch {
       this.stamps.delete(manifestPath)
@@ -497,10 +528,7 @@ export class WorkingRomRegistry {
     // Trusted only once every file is older than the window around the last
     // look: a change inside it may not have moved the key.
     // Or, for a stamp our own write took, once nothing has a time later than that write's.
-    if (seen && seen.key === now.key) {
-      if (now.newest < seen.takenAt - RACY_MS) return { same: true }
-      if (seen.own !== undefined && now.newest <= seen.own) return { same: true }
-    }
+    if (seen && trusts(seen, now)) return { same: true }
     const persisted = persistedOps(directory)
     const same =
       sameLayers(persisted.applied, working.stack) && sameLayers(persisted.redo, working.redoStack)
@@ -730,6 +758,7 @@ export class WorkingRomRegistry {
       appliedRemoved: 1,
       redoAdded: 1,
       redoRemoved: 0,
+      moves: 'toRedo',
     })
     return { status: 'ok', ...stateOf(working) }
   }
@@ -768,6 +797,7 @@ export class WorkingRomRegistry {
       appliedRemoved: 0,
       redoAdded: 0,
       redoRemoved: 1,
+      moves: 'toApplied',
     })
     return { status: 'ok', ...stateOf(working) }
   }

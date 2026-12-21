@@ -6,6 +6,7 @@
  * Every byte here is synthetic (syntheticRegistryRom, buildCart): CI has no ROM.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+import { existsSync } from 'fs'
 import * as fs from 'fs'
 import * as path from 'path'
 import * as os from 'os'
@@ -21,13 +22,18 @@ import {
 } from '../../../src/project/OpsStore'
 import { appendLayer, pushRedoLayer } from '../support/opsFixtures'
 import type { Layer } from '../../../src/project/WorkingRom'
+import { WorkingRom } from '../../../src/project/WorkingRom'
 import { FULL_WORD_MASK } from '../../../src/rom/PaletteOp'
 import { loromToOffset } from '../../../src/rom/addressing'
 import { buildCart } from '../support/syntheticGfxCart'
 import { fakeRom, MARIO_RED_ADDR } from '../support/syntheticRegistryRom'
 
 /** Every wrapped fs call is logged, so a test can say "nothing was written" or "read once". */
-const fsLog = vi.hoisted(() => ({ calls: [] as { call: string; target: string }[] }))
+const fsLog = vi.hoisted(() => ({
+  calls: [] as { call: string; target: string }[],
+  /** Runs before each wrapped call: lets a test land an outside change at a chosen moment. */
+  hook: null as null | ((call: string, target: string) => void),
+}))
 vi.mock('fs', async importOriginal => {
   const actual = await importOriginal<typeof import('fs')>()
   const wrapped: Record<string, unknown> = { ...actual }
@@ -41,10 +47,13 @@ vi.mock('fs', async importOriginal => {
     'mkdirSync',
     'rmdirSync',
     'readFileSync',
+    'readdirSync',
   ] as const) {
     const real = actual[name] as (...args: unknown[]) => unknown
     wrapped[name] = (...args: unknown[]) => {
-      fsLog.calls.push({ call: name, target: String(args[0]).replace(/\\/g, '/') })
+      const target = String(args[0]).replace(/\\/g, '/')
+      fsLog.calls.push({ call: name, target })
+      fsLog.hook?.(name, target)
       return real(...args)
     }
   }
@@ -61,6 +70,7 @@ beforeEach(() => {
   working = new WorkingRomRegistry(romRegistry)
 })
 afterEach(() => {
+  fsLog.hook = null
   fs.rmSync(tmp, { recursive: true, force: true })
 })
 
@@ -292,15 +302,11 @@ describe('#1442 the stamp after our own write', () => {
   })
 
   describe('one parse per layer file', () => {
-    it('a slow re-read reads each layer file once, applied and redo, duplicates included', () => {
+    it('a slow re-read reads each layer file once, applied and redo', () => {
       const { manifestPath, dir } = makeProject()
       setRed(manifestPath, '$391F', '$1000')
       setRed(manifestPath, '$1000', '$2000')
       working.undo(manifestPath) // redo: the $2000 layer
-      const redoFile = fs.readdirSync(path.join(dir, 'ops', 'redo'))[0]
-      // A pulled stray: a copy of an APPLIED layer in the redo area, to force the compare.
-      const applied = fs.readFileSync(path.join(dir, 'ops', '0000.json'), 'utf8')
-      fs.writeFileSync(path.join(dir, 'ops', 'redo', '0009.json'), applied)
       appendLayer(dir, redLayer('pulled', '$1000', '$3000')) // forces the slow path
 
       const parse = vi.spyOn(JSON, 'parse')
@@ -317,7 +323,6 @@ describe('#1442 the stamp after our own write', () => {
         expect(reads).toEqual([...new Set(reads)]) // none twice
         expect(layerParses).toBeLessThanOrEqual(reads.length)
       }
-      expect(redoFile).toBeDefined()
     })
   })
 })
@@ -334,24 +339,44 @@ describe('#1442 the redo compare uses the read, not the disk now', () => {
     fs.mkdirSync(dir)
   })
 
-  it('an applied file rewritten after the read cannot make an old-content copy look different', () => {
+  it('a copy equal to what was read but not to the applied file now is kept, not deleted', () => {
     appendLayer(dir, layer('A', '$1000'))
     pushRedoLayer(dir, layer('B', '$2000')) // redo/0000.json is B; give it A's old content by id
+    const old = fs.readFileSync(path.join(dir, 'ops', '0000.json'), 'utf8')
+    fs.writeFileSync(path.join(dir, 'ops', 'redo', '0000.json'), old)
+    const reads = new LayerReads()
+    loadLayers(dir, reads) // the replay's read: A holds $1000
+    // A pull rewrites the applied A after that read: the copy is now the last one of the old content.
+    fs.writeFileSync(path.join(dir, 'ops', '0000.json'), old.replace('$1000', '$5555'))
+    expect([...dropRedoDuplicates(dir, new Set(['A']), reads)]).toEqual(['A'])
+    const kept = fs.readdirSync(path.join(dir, 'ops')).filter(n => n.startsWith('redo.kept.'))
+    expect(kept).toHaveLength(1)
+    expect(fs.readFileSync(path.join(dir, 'ops', kept[0], '0000.json'), 'utf8')).toBe(old)
+  })
+
+  it('a copy equal to the read AND to the applied file now is still deleted as a duplicate', () => {
+    appendLayer(dir, layer('A', '$1000'))
+    pushRedoLayer(dir, layer('B', '$2000'))
     fs.writeFileSync(
       path.join(dir, 'ops', 'redo', '0000.json'),
       fs.readFileSync(path.join(dir, 'ops', '0000.json'), 'utf8'),
     )
-    const reads = new LayerReads()
-    loadLayers(dir, reads) // the replay's read: A holds $1000
-    // A pull rewrites the applied A after that read.
-    fs.writeFileSync(
-      path.join(dir, 'ops', '0000.json'),
-      fs.readFileSync(path.join(dir, 'ops', '0000.json'), 'utf8').replace('$1000', '$5555'),
-    )
-    expect([...dropRedoDuplicates(dir, new Set(['A']), reads)]).toEqual(['A'])
-    // Equal to what was READ: deleted as a proven duplicate, not moved aside.
+    expect([...dropRedoDuplicates(dir, new Set(['A']), new LayerReads())]).toEqual(['A'])
     expect(fs.existsSync(path.join(dir, 'ops', 'redo', '0000.json'))).toBe(false)
     expect(fs.readdirSync(path.join(dir, 'ops')).some(n => n.startsWith('redo.kept.'))).toBe(false)
+  })
+
+  // C3: a failure is as final as a success within one read, or sweep, load and
+  // dedupe could each see a different file.
+  it('a layer file that failed on the first read gives the same answer to every later step', () => {
+    const file = path.join(dir, 'ops', '0000.json')
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    const reads = new LayerReads()
+    expect(reads.object(file)).toBeUndefined() // the sweep's or the dedupe's look: not there yet
+    fs.writeFileSync(file, JSON.stringify(layer('A', '$1000'))) // a pull lands it
+    expect(() => loadLayers(dir, reads)).toThrow() // the load still sees the first read
+    expect(reads.object(file)).toBeUndefined()
+    expect(loadLayers(dir)).toHaveLength(1) // a NEW read sees the file as it is
   })
 
   it('and a copy equal only to the NEW disk content is kept, never deleted', () => {
@@ -368,5 +393,217 @@ describe('#1442 the redo compare uses the read, not the disk now', () => {
     const kept = fs.readdirSync(path.join(dir, 'ops')).filter(n => n.startsWith('redo.kept.'))
     expect(kept).toHaveLength(1)
     expect(fs.readFileSync(path.join(dir, 'ops', kept[0], '0000.json'), 'utf8')).toBe(rewritten)
+  })
+})
+
+/** Review round: an outside change landing between an edit's own get() and its write. */
+describe('#1442 a change between get() and our own write is never stamped as seen', () => {
+  const spin = (ms: number): void => {
+    const end = Date.now() + ms
+    while (Date.now() < end) {
+      // a ctime clock is coarse
+    }
+  }
+  const hx = (n: number): string => '$' + n.toString(16).toUpperCase().padStart(4, '0')
+  const wordAt = (m: string, addr: number): number => {
+    const r = working.get(m)
+    if (r.status !== 'ok') throw new Error(r.status)
+    const off = loromToOffset(addr, r.working.baseBytes().length, false) as number
+    return r.working.bytes()[off] | (r.working.bytes()[off + 1] << 8)
+  }
+  /** A second edit (another word) whose `append` first runs `outside`: after get() and wouldChange, before the write. */
+  function editDuring(m: string, outside: () => void): void {
+    const real = WorkingRom.prototype.append
+    let ran = false
+    const spy = vi.spyOn(WorkingRom.prototype, 'append').mockImplementation(function (
+      this: WorkingRom,
+      l: Layer,
+    ) {
+      if (!ran) {
+        ran = true
+        outside()
+      }
+      return real.call(this, l)
+    })
+    try {
+      const cur = wordAt(m, MARIO_RED_ADDR + 2)
+      const r = setWordAt(m, MARIO_RED_ADDR + 2, hx(cur), hx((cur ^ 1) & 0x7fff))
+      expect(['ok', 'stale']).toContain(r)
+    } finally {
+      spy.mockRestore()
+    }
+    expect(ran).toBe(true)
+  }
+  const setWordAt = (m: string, addr: number, oldHex: string, newHex: string): string =>
+    working.setWord(m, { romAddr: addr, oldHex, newHex }).status
+
+  // A1: the stamp the write takes must not vouch for a file it never read.
+  it('an mtime-preserving same-size rewrite in that gap is picked up', () => {
+    const { manifestPath, dir } = makeProject()
+    expect(setRed(manifestPath, '$391F', '$1000').status).toBe('ok')
+    const file = path.join(dir, 'ops', '0000.json')
+    const pinned = new Date('2026-01-01T00:00:00Z')
+    fs.utimesSync(file, pinned, pinned)
+    spin(2500) // past the racy window, so the next get is trusted by age alone
+    working.get(manifestPath)
+    editDuring(manifestPath, () => {
+      spin(30)
+      fs.writeFileSync(
+        file,
+        fs.readFileSync(file, 'utf8').replace('"new":"$1000"', '"new":"$7C00"'),
+      )
+      fs.utimesSync(file, pinned, pinned)
+    })
+    spin(30)
+    expect(wordAt(manifestPath, MARIO_RED_ADDR)).toBe(0x7c00)
+  })
+
+  // C1: a layer pulled in during that gap.
+  it('a layer pulled in during that gap is picked up', () => {
+    const { manifestPath, dir } = makeProject()
+    expect(setRed(manifestPath, '$391F', '$1000').status).toBe('ok')
+    editDuring(manifestPath, () =>
+      appendLayer(dir, {
+        id: 'pulled',
+        label: 'pulled',
+        ops: [{ address: '$00B2CE', old: '$1000', new: '$3000' }],
+      }),
+    )
+    expect(wordAt(manifestPath, MARIO_RED_ADDR)).toBe(0x3000)
+  })
+})
+
+describe('#1442 more of our own writes keep the stamp', () => {
+  const layerWord = (m: string): number => {
+    const r = working.get(m)
+    if (r.status !== 'ok') throw new Error(r.status)
+    const off = loromToOffset(MARIO_RED_ADDR, r.working.baseBytes().length, false) as number
+    return r.working.bytes()[off] | (r.working.bytes()[off + 1] << 8)
+  }
+
+  // C2: an edit that ends a redo future removes the redo files; the stamp must expect exactly that.
+  it('an edit made while redo exists leaves the next get with nothing to read', () => {
+    const { manifestPath } = makeProject()
+    setRed(manifestPath, '$391F', '$1000')
+    working.undo(manifestPath) // redo: one layer
+    expect(setRed(manifestPath, '$391F', '$2000').status).toBe('ok') // ends it
+    fsLog.calls.length = 0
+    expect(layerWord(manifestPath)).toBe(0x2000)
+    expect(layerReads()).toEqual([])
+  })
+
+  // D4: an undo moves one file; the file that appears in redo must be that file.
+  it('a pull that swaps the file we moved into redo for another is picked up', () => {
+    const { manifestPath, dir } = makeProject()
+    setRed(manifestPath, '$391F', '$1000')
+    const redoFile = path.join(dir, 'ops', 'redo', '0000.json')
+    let armed = false
+    let done = false
+    fsLog.hook = (call, target) => {
+      if (call === 'renameSync' && target.endsWith('/ops/0000.json')) armed = true
+      else if (armed && !done && call === 'readdirSync') {
+        done = true
+        // Between our rename and the stamp: the moved file is replaced by a different layer.
+        fs.rmSync(redoFile)
+        fs.writeFileSync(
+          redoFile,
+          JSON.stringify({
+            id: 'foreign',
+            label: 'foreign redo layer',
+            ops: [{ address: '$00B2CE', old: '$391F', new: '$7C00' }],
+          }),
+        )
+      }
+    }
+    expect(working.undo(manifestPath).status).toBe('ok')
+    fsLog.hook = null
+    expect(done).toBe(true)
+    expect(working.editStack(manifestPath)).toMatchObject({ redoLabel: 'foreign redo layer' })
+  })
+})
+
+/** C5: the unchanged decision swept over masks and bit positions, not one case. */
+describe('#1441 the unchanged decision, swept', () => {
+  it('word edits: unchanged exactly when no differing bit survives the mask', () => {
+    const { manifestPath } = makeProject()
+    const current = 0x391f
+    let cases = 0
+    for (const mask of [undefined, FULL_WORD_MASK, 0x00ff, 0xff00]) {
+      const effective = mask ?? 0x7fff
+      for (let bit = 0; bit < 16; bit++) {
+        const next = current ^ (1 << bit)
+        const hex = '$' + next.toString(16).toUpperCase().padStart(4, '0')
+        const r = setRed(manifestPath, '$391F', hex, mask)
+        // The op writes `new & mask` over the whole word, so it is a no-op only when that IS the current word.
+        const expectUnchanged = (next & effective) === current
+        expect(r.status, `mask ${mask} bit ${bit}`).toBe(expectUnchanged ? 'unchanged' : 'ok')
+        if (r.status === 'ok') expect(working.undo(manifestPath).status).toBe('ok')
+        cases++
+      }
+    }
+    expect(cases).toBe(64)
+  })
+
+  describe('graphics: several characters in one save', () => {
+    function gfxProject(): string {
+      const romPath = path.join(tmp, 'gfx.sfc')
+      fs.writeFileSync(romPath, buildCart({ filler: 4096 }).rom.buffer)
+      romRegistry.register(romPath)
+      return createProject({ romPath, name: 'Gfx', directory: path.join(tmp, 'Gfx') }).manifestPath
+    }
+    const px = (tile: number, value: number) => ({
+      file: 2,
+      tile,
+      pixels: [{ x: 0, y: 0, value }],
+    })
+
+    it('one changed character among unchanged ones is a change; all unchanged is not', () => {
+      const m = gfxProject()
+      expect(working.setGfx(m, [px(0, 1), px(1, 1)]).status).toBe('ok')
+      const rows: [string, ReturnType<typeof px>[], string][] = [
+        ['both as they are', [px(0, 1), px(1, 1)], 'unchanged'],
+        ['first as it is, second new', [px(0, 1), px(1, 2)], 'ok'],
+        ['first new, second as it was', [px(0, 3), px(1, 2)], 'ok'],
+        ['both as they now are', [px(0, 3), px(1, 2)], 'unchanged'],
+      ]
+      for (const [name, chars, want] of rows) {
+        expect(working.setGfx(m, chars).status, name).toBe(want)
+      }
+      expect(rows.length).toBe(4)
+    })
+  })
+})
+
+/** C4: what the servers answer. Needs the Theia workspace (they import inversify), as Map16WriteGate does. */
+const theiaInstalled = existsSync(
+  path.resolve(__dirname, '../../../theia/node_modules/@theia/core/package.json'),
+)
+describe.skipIf(!theiaInstalled)('#1441 the servers on an unchanged edit', () => {
+  it('palette setColor with the color it has replies as the palettes stand and writes nothing', async () => {
+    const { PaletteServiceImpl } = await import('../../../theia/extension/src/node/palette-server')
+    const { manifestPath, dir } = makeProject()
+    const svc = Object.assign(new PaletteServiceImpl(), { workingRoms: working })
+    const loaded = await svc.loadPalettes(manifestPath)
+    expect(loaded.status).not.toBe('stale')
+    fsLog.calls.length = 0
+    const r = await svc.setColor(manifestPath, MARIO_RED_ADDR, '$391F', '$391F')
+    expect(r).toEqual(loaded)
+    expect(fsLog.calls.filter(c => MUTATING.has(c.call) && underOps(c))).toEqual([])
+    expect(opsTree(dir)).toEqual([])
+    await svc.setColor(manifestPath, MARIO_RED_ADDR, '$391F', '$1000')
+    expect(opsTree(dir)).toHaveLength(1)
+  })
+
+  it('gfx saveGfx of pixels the ROM already shows answers unchanged, and adds no layer', async () => {
+    const { GfxServiceImpl } = await import('../../../theia/extension/src/node/gfx-server')
+    const romPath = path.join(tmp, 'gfx.sfc')
+    fs.writeFileSync(romPath, buildCart({ filler: 4096 }).rom.buffer)
+    romRegistry.register(romPath)
+    const m = createProject({ romPath, name: 'Gfx', directory: path.join(tmp, 'Gfx') }).manifestPath
+    const svc = Object.assign(new GfxServiceImpl(), { workingRoms: working })
+    const chars = [{ file: 2, tile: 0, pixels: [{ x: 0, y: 0, value: 1 }] }]
+    expect((await svc.saveGfx(m, chars)).status).toBe('ok')
+    expect(await svc.saveGfx(m, chars)).toEqual({ status: 'unchanged' })
+    expect(opsTree(dirOf(m))).toHaveLength(1)
   })
 })
