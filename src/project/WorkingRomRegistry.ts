@@ -639,7 +639,7 @@ export class WorkingRomRegistry {
       // Staged first so a failed write throws before the redo history is
       // touched; the aside rename comes before the commit so the layer never
       // sits on disk next to a redo future it ended.
-      staged = stageLayer(dir, layer)
+      const mine = (staged = stageLayer(dir, layer))
       aside = setRedoAside(dir, layer.id)
       commitLayer(staged)
       if (aside) dropRedoAside(aside)
@@ -653,7 +653,7 @@ export class WorkingRomRegistry {
           redoAdded: 0,
           redoRemoved: before?.redo.length ?? 0,
         },
-        () => committedHolds(staged),
+        () => committedHolds(mine),
       )
       return null
     } catch (err) {
