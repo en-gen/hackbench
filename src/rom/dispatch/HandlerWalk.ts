@@ -539,7 +539,7 @@ export function walkHandler(rom: RomFile, entry: number, opts: WalkOptions): Wal
   function path(start: number, m: boolean, x: boolean, depth: number): void {
     let addr = start
     // Cast, not just annotated: an annotated initialiser narrows `acc` to
-    // 'unknown' and the AND branch's 'immediate' test then reads as dead.
+    // 'unknown' and the AND branch's 'table' test then reads as dead.
     let acc = { kind: 'unknown' } as AccumulatorSource
     let yHoldsSpriteNumber = false
 
@@ -653,12 +653,10 @@ export function walkHandler(rom: RomFile, entry: number, opts: WalkOptions): Wal
         }
       } else if (op === OP_AND_IMM) {
         // Any AND this walk does not evaluate changes A, so the old value
-        // must not survive it (LDA #5 : AND #3 holds 1, not 5). An 8-bit
-        // AND of a known immediate is evaluated; the rest is unknown.
-        acc =
-          m && acc.kind === 'immediate'
-            ? { kind: 'immediate', value: acc.value & bytes[1] }
-            : { kind: 'unknown' }
+        // must not survive it (LDA #5 : AND #3 is not 5). Evaluating it would
+        // be interpreting ROM code outside the permitted interpreter
+        // (.claude/rules/rom-interpretation.md), so it is unknown.
+        acc = { kind: 'unknown' }
       } else if (op === OP_LDA_IMM && m) {
         acc = { kind: 'immediate', value: bytes[1] }
       } else if (op === OP_LDA_ABS || op === OP_LDA_ABS_X || op === OP_LDA_ABS_Y) {

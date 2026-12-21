@@ -75,17 +75,20 @@ describe('the return probe shares one step budget (#1438)', () => {
 describe('the accumulator after AND #imm (#1439)', () => {
   const callAt = (rom: RomFile) => walkHandler(rom, AT, { watch }).reached.get('wanted')!
 
+  // The walk does not evaluate ROM code (.claude/rules/rom-interpretation.md),
+  // so an AND of a loaded immediate is unknown, whatever the mask; the one
+  // loaded must not survive it, not even when the mask is $FF.
   it.each([
-    [0x05, 0x03, 0x01],
-    [0xff, 0x0f, 0x0f],
-    [0xf0, 0x3c, 0x30],
-    [0x80, 0x7f, 0x00],
-    [0xaa, 0x55, 0x00],
-    [0x5a, 0xff, 0x5a],
-  ])('LDA #%i : AND #%i holds the masked value %i, not the one loaded', (value, mask, want) => {
+    [0x05, 0x03],
+    [0xff, 0x0f],
+    [0xf0, 0x3c],
+    [0x80, 0x7f],
+    [0xaa, 0x55],
+    [0x5a, 0xff],
+  ])('LDA #%i : AND #%i leaves the accumulator unknown, not the one loaded', (value, mask) => {
     const rom = blankRom()
     rom.writeAt(AT, [0xa9, value, 0x29, mask, ...jsr(TARGET), ...RTS])
-    expect(callAt(rom).accumulator).toEqual({ kind: 'immediate', value: want })
+    expect(callAt(rom).accumulator).toEqual({ kind: 'unknown' })
   })
 
   it.each([0x0001, 0x00ff, 0x8000, 0xffff])(
