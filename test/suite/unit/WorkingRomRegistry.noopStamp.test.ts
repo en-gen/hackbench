@@ -607,3 +607,65 @@ describe.skipIf(!theiaInstalled)('#1441 the servers on an unchanged edit', () =>
     expect(opsTree(dirOf(m))).toHaveLength(1)
   })
 })
+
+/** CodeRabbit: another process rewrites the file we just committed, before our stamp. */
+describe('#1442 a rewrite between our commit and our stamp is picked up', () => {
+  const word = (m: string): number => {
+    const r = working.get(m)
+    if (r.status !== 'ok') throw new Error(r.status)
+    const off = loromToOffset(MARIO_RED_ADDR, r.working.baseBytes().length, false) as number
+    return r.working.bytes()[off] | (r.working.bytes()[off + 1] << 8)
+  }
+  /** Runs `rewrite` once, at the first read or listing after a `.tmp` is renamed into place. */
+  const afterCommit = (rewrite: () => void, renamed = /\.tmp$/): void => {
+    let armed = false
+    let done = false
+    fsLog.hook = (call, target) => {
+      if (call === 'renameSync' && renamed.test(target)) armed = true
+      else if (armed && !done && (call === 'readFileSync' || call === 'readdirSync')) {
+        done = true
+        rewrite()
+      }
+    }
+  }
+
+  it.each([
+    ['same size', (t: string) => t.replace('"new":"$1000"', '"new":"$7C00"')],
+    ['different size', (t: string) => t.replace('"new":"$1000"', '"new":"$7C00" ') + '\n\n'],
+  ])('an edit whose file is rewritten (%s) is read again by the next get', (_name, change) => {
+    const { manifestPath, dir } = makeProject()
+    const file = path.join(dir, 'ops', '0000.json')
+    afterCommit(() => fs.writeFileSync(file, change(fs.readFileSync(file, 'utf8'))))
+    expect(setRed(manifestPath, '$391F', '$1000').status).toBe('ok')
+    fsLog.hook = null
+    expect(word(manifestPath)).toBe(0x7c00)
+  })
+
+  // Size and mtime put back, so the moved file looks like ours to the stat check: only its bytes differ.
+  it('an undo whose moved file is rewritten, mtime restored, is read again by the next get', () => {
+    const { manifestPath, dir } = makeProject()
+    setRed(manifestPath, '$391F', '$1000')
+    const pinned = new Date('2026-01-01T00:00:00Z')
+    fs.utimesSync(path.join(dir, 'ops', '0000.json'), pinned, pinned)
+    const end = Date.now() + 2500 // past the racy window, so the stamp before the undo is trusted
+    while (Date.now() < end) {
+      // wait
+    }
+    working.get(manifestPath)
+    const file = path.join(dir, 'ops', 'redo', '0000.json')
+    afterCommit(
+      () => {
+        fs.writeFileSync(
+          file,
+          fs.readFileSync(file, 'utf8').replace('"new":"$1000"', '"new":"$7C00"'),
+        )
+        fs.utimesSync(file, pinned, pinned)
+      },
+      /\/ops\/0000\.json$/, // an undo renames the applied file; there is no temp
+    )
+    expect(working.undo(manifestPath).status).toBe('ok')
+    fsLog.hook = null
+    working.redo(manifestPath) // the redo applies what is on disk now
+    expect(word(manifestPath)).toBe(0x7c00)
+  })
+})

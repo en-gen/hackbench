@@ -37,6 +37,8 @@ import {
   commitLayer,
   discardStaged,
   StagedLayer,
+  committedHolds,
+  topLayerText,
   LayerReads,
   OpsStamp,
 } from './OpsStore'
@@ -472,7 +474,9 @@ export class WorkingRomRegistry {
    * After a write of ours, re-stamps from the DISK, not from what we expect:
    * the stamp is taken only when the files that moved are exactly the ones
    * this write moved (`delta`), so a layer a pull dropped in between does not
-   * get stamped as seen. Anything else, or no verified stamp before the write,
+   * get stamped as seen. The file that arrived must also hold the exact bytes
+   * we wrote or moved (`contentIntact`, a raw read of that one file), so a
+   * rewrite between our commit and this stamp is not vouched for. Anything else, or no verified stamp before the write,
    * drops the stamp and the next get() re-reads, as it always did. The stamp
    * before the write must itself pass get()'s trust test (verifiedStamp), so a
    * rewrite since get() that moved only ctime is not vouched for. Residual
@@ -484,6 +488,7 @@ export class WorkingRomRegistry {
     directory: string,
     before: OpsStamp | undefined,
     delta: OwnDelta,
+    contentIntact: boolean,
   ): void {
     try {
       const takenAt = Date.now()
@@ -508,7 +513,7 @@ export class WorkingRomRegistry {
               tail(missing(after.redo, before.redo)[0])
             : tail(missing(before.redo, after.redo)[0]) ===
               tail(missing(after.applied, before.applied)[0])))
-      if (owned && moved)
+      if (owned && moved && contentIntact)
         this.stamps.set(manifestPath, { key: after.key, takenAt, own: after.newest })
       else this.stamps.delete(manifestPath)
     } catch {
@@ -633,12 +638,18 @@ export class WorkingRomRegistry {
       aside = setRedoAside(dir, layer.id)
       commitLayer(staged)
       if (aside) dropRedoAside(aside)
-      this.stampOwnWrite(manifestPath, dir, before, {
-        appliedAdded: 1,
-        appliedRemoved: 0,
-        redoAdded: 0,
-        redoRemoved: before?.redo.length ?? 0,
-      })
+      this.stampOwnWrite(
+        manifestPath,
+        dir,
+        before,
+        {
+          appliedAdded: 1,
+          appliedRemoved: 0,
+          redoAdded: 0,
+          redoRemoved: before?.redo.length ?? 0,
+        },
+        committedHolds(staged),
+      )
       return null
     } catch (err) {
       if (staged) compensate(() => discardStaged(staged as StagedLayer))
@@ -740,6 +751,7 @@ export class WorkingRomRegistry {
     if (!layer) return { status: 'ok', ...stateOf(working) }
 
     const before = this.verifiedStamp(manifestPath, project.directory)
+    const leaving = topLayerText(project.directory, 'applied')
     try {
       // One rename, so the layer is in one area before and after; a failure
       // changes nothing on disk. The move names the layer, so a file pulled on
@@ -753,13 +765,13 @@ export class WorkingRomRegistry {
       return { status: 'io-error', reason: (err as Error).message }
     }
 
-    this.stampOwnWrite(manifestPath, project.directory, before, {
-      appliedAdded: 0,
-      appliedRemoved: 1,
-      redoAdded: 1,
-      redoRemoved: 0,
-      moves: 'toRedo',
-    })
+    this.stampOwnWrite(
+      manifestPath,
+      project.directory,
+      before,
+      { appliedAdded: 0, appliedRemoved: 1, redoAdded: 1, redoRemoved: 0, moves: 'toRedo' },
+      leaving !== undefined && leaving === topLayerText(project.directory, 'redo'),
+    )
     return { status: 'ok', ...stateOf(working) }
   }
 
@@ -785,6 +797,7 @@ export class WorkingRomRegistry {
     if (!layer) return { status: 'ok', ...stateOf(working) }
 
     const before = this.verifiedStamp(manifestPath, project.directory)
+    const leaving = topLayerText(project.directory, 'redo')
     try {
       moveRedoToLayers(project.directory, layer.id) // one rename, as in undo
     } catch (err) {
@@ -792,13 +805,13 @@ export class WorkingRomRegistry {
       return { status: 'io-error', reason: (err as Error).message }
     }
 
-    this.stampOwnWrite(manifestPath, project.directory, before, {
-      appliedAdded: 1,
-      appliedRemoved: 0,
-      redoAdded: 0,
-      redoRemoved: 1,
-      moves: 'toApplied',
-    })
+    this.stampOwnWrite(
+      manifestPath,
+      project.directory,
+      before,
+      { appliedAdded: 1, appliedRemoved: 0, redoAdded: 0, redoRemoved: 1, moves: 'toApplied' },
+      leaving !== undefined && leaving === topLayerText(project.directory, 'applied'),
+    )
     return { status: 'ok', ...stateOf(working) }
   }
 }

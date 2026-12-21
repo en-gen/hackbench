@@ -343,6 +343,8 @@ export function loadLayers(projectDirectory: string, reads = new LayerReads()): 
 export interface StagedLayer {
   tmp: string
   final: string
+  /** Exactly what was written, so a caller can tell the file is still ours after the commit. */
+  text: string
 }
 
 /**
@@ -359,14 +361,46 @@ export function stageLayer(projectDirectory: string, layer: Layer): StagedLayer 
   const tmp = `${final}.${process.pid}.tmp`
   // Same pid, so a leftover is this process's own earlier failure, never a sibling's live temp.
   fs.rmSync(tmp, { force: true })
-  writeTempFile(tmp, formatLayerFile(layer))
-  return { tmp, final }
+  const text = formatLayerFile(layer)
+  writeTempFile(tmp, text)
+  return { tmp, final, text }
 }
 
 /** Puts a staged layer on the stack, retrying the short Windows locks; refuses to replace a file. */
 export function commitLayer(staged: StagedLayer): void {
   requireAbsent(staged.final)
   renameWithRetry(staged.tmp, staged.final)
+}
+
+/**
+ * Whether the committed file still holds the bytes staged: a raw read of the
+ * one file we wrote, not a layer parse. False on any difference or failure.
+ */
+export function committedHolds(staged: StagedLayer): boolean {
+  try {
+    return fs.readFileSync(staged.final, 'utf8') === staged.text
+  } catch {
+    return false
+  }
+}
+
+/**
+ * The raw text of the newest layer file in the applied or redo area, or
+ * undefined: what an undo or redo is about to move, and what arrives. A raw
+ * read, not a parse.
+ */
+export function topLayerText(
+  projectDirectory: string,
+  area: 'applied' | 'redo',
+): string | undefined {
+  const dir = area === 'applied' ? opsDir(projectDirectory) : redoDir(projectDirectory)
+  try {
+    const files = layerFiles(dir)
+    const last = files[files.length - 1]
+    return last === undefined ? undefined : fs.readFileSync(path.join(dir, last), 'utf8')
+  } catch {
+    return undefined
+  }
 }
 
 /** Removes a staged layer that will not be committed. */
