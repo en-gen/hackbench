@@ -98,12 +98,15 @@ and both were measured by lowering them until a verdict on vanilla moved:
 
 | Ceiling | Value | Lowest value that still changes nothing |
 |---|---|---|
-| `DEFAULT_PROBE_BUDGET` | 1500 | 159 |
+| `DEFAULT_PROBE_BUDGET` | 4000 | not re-bisected; peak charge 1473 (see below) |
 | `DEFAULT_PROBE_DEPTH` | 64 | 5 |
 
-The budget counts distinct `(address, M, X)` states across every branch
-side, not straight-line length, so a branchy non-returning dispatcher
-reaches it well short of 1500 real instructions. Before, exhausting it read
+Since #1438 the budget is ONE counter for a whole top-level probe, nested calls included, where it used to be refilled for every nested call and a chain of branching calls cost twice as much per level. A probe is charged the sum of the OWN steps (without callees) of every distinct decided (non-provisional) routine state it reaches, each counted once, whether that state was decided just now or remembered. A provisional state (cut by a cycle or the depth cap, never memoised) is decoded and charged again each time it is re-decided within the probe; the total stays bounded by the budget and a refusal is explicit, so this costs coverage, never a wrong verdict. So the same calls cost the same in either order, a helper called many times costs once, and a remembered callee cannot overdraw the budget into a decision. Decoded steps per top-level probe stay bounded by the budget, since a charge is not a decode; the closure merge is not counted. The old per-call lowest value (159) is superseded. Measured peak charge of one top-level probe, per ROM: vanilla 1427, magic 1427, GPW 2 1473, GPW 1.2 1424, Invictus 1454, a seventh cart 1443, 7VL 1444 (7 ROMs x 201 ids through `walkHandler`; one run, one machine); real steps peaked at 629-664. 4000 is about 2.7x the worst charge. An earlier scheme that charged a remembered callee its whole recorded cost compounded (a helper called k times per level, n deep, cost about k^n) and was dropped.
+
+Two callees sharing a JMP tail are two routine states and cost their own steps each, in either order. What this does NOT cover: a remembered verdict still skips the depth cap (as before #1438), so `probeDepth` refusals may depend on how deep the first caller was; and `stops` can still differ by order when `insnBudget` binds (inherent to re-walks); and the first refusal met is the one reported, so when a depth refusal precedes budget exhaustion the stop reads `probeDepth` although the budget ran out (label only: the verdict is still a refusal, and a return on any branch still wins); and the closure merge at each call site is uncounted work, quadratic in closure size (a parent calling a routine with 1,300 distinct returning callees 1,300 times stays under 4000 steps but does about 1.7 million set operations), unreachable on the corpus (peak charge 1424-1473). The reported `stops` are sorted alphabetically, so the text the reader prints is stable.
+
+Before #1438 the budget counted distinct `(address, M, X)` states per call, not straight-line length, so a branchy non-returning dispatcher
+reaches it well short of the budget (1500 then) in real instructions. Before, exhausting it read
 as "returns", and the walk then decoded whatever followed the call as code:
 measured on a synthetic ROM, 1499 NOPs in front of a dead end gave "does
 not return" and 1500 gave "returns".
@@ -401,7 +404,7 @@ and left 4:
 
 Three confirmation mutants were then run to check the new tests were not
 passing for the wrong reason: `DEFAULT_PROBE_BUDGET` 1500 to 158 (killed;
-the corpus needs 159), and the floor losing $2B instead of $1F (killed).
+the corpus needs 159 under the old per-call counter; the shared one peaks at 1473 charged), and the floor losing $2B instead of $1F (killed).
 Nothing here says the suite has no other holes. It says these 29 are
 covered.
 
