@@ -1,0 +1,3 @@
+### Added
+
+- Docs: `docs/architecture/design-review-2026-12-18.md` and 61 appendices under `docs/architecture/design-review-2026-12-18/`, a read-only review of the code, tests, CI, tooling and process at `e6b19d1d`. Each appendix pairs one reviewer's findings with a second agent's attempt to refute them. It covers fuzzing of the ROM readers and the edit store, a comparison of the 122 Layer 1 object handlers with the disassembly, a prototype of a fact-split map model, and 40 issue drafts that were not filed. Timings are from one shared machine, mostly the vanilla ROM; nothing was run in the app. No product code changed.
