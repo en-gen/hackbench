@@ -26,8 +26,8 @@ import {
   resolveHandlerSite,
   type GfxRoutine,
 } from '../../../../src/rom/dispatch/GfxRoutineReader'
-import { walkHandler } from '../../../../src/rom/dispatch/HandlerWalk'
-import { CORPUS, freshRom, hasRoms } from '../../support/corpus'
+import { walkHandler, DEFAULT_PROBE_BUDGET } from '../../../../src/rom/dispatch/HandlerWalk'
+import { CORPUS, freshRom, hasRoms, romsOnDisk } from '../../support/corpus'
 
 const romsPresent = hasRoms()
 
@@ -181,7 +181,12 @@ describe.skipIf(!romsPresent)('the classification as the six carts hold it', () 
     // the two ids that refuse are $4F and $50, both `ambiguous`, so their
     // stops are discarded and no count moves. Measured thresholds, by
     // bisecting each ceiling against the default result on all six carts:
-    // the corpus needs a budget of 159 and a depth of 5.
+    // the corpus needs a depth of 5. The budget charges a probe the own
+    // steps of each distinct routine it reaches; the peak charge of one
+    // top-level probe was 1427/1427/1473/1424/1454/1443/1444 per ROM
+    // (vanilla, magic, GPW 2, GPW 1.2, Invictus, a seventh cart, 7VL; 7 ROMs
+    // x 201 ids through walkHandler; one run, one machine), against a default
+    // of 4000, about 2.7x the worst. The old per-call 159 is stale.
     for (const { name, rom } of allRoms()) {
       const refused: string[] = []
       for (let id = 0; id < TILEMAP_IDS; id++) {
@@ -194,6 +199,48 @@ describe.skipIf(!romsPresent)('the classification as the six carts hold it', () 
         }
       }
       expect(refused, name).toEqual([])
+    }
+  })
+
+  // Only an `unreached` reading keeps its stops, so this inspects those; the
+  // walkHandler test above is what sees a refusal on every id.
+  it('no reading on any cart carries a probe refusal, over all 201 ids', () => {
+    for (const { name, rom } of allRoms()) {
+      const refused: string[] = []
+      for (const [id, r] of readGfxRoutines(rom)) {
+        if (
+          r.kind === 'unreached' &&
+          r.stops.some(s => s === 'probeBudget' || s === 'probeDepth')
+        ) {
+          refused.push(`$${id.toString(16)}`)
+        }
+      }
+      expect(refused, name).toEqual([])
+    }
+  })
+
+  it('measures the charged peak of one top-level probe against the default budget', () => {
+    // Measured per cart, ids 0-200 through walkHandler at an unbounded probe
+    // budget, so the figure is what a probe needs, not what it was allowed.
+    const peaks: Record<string, number> = {}
+    for (const name of romsOnDisk()) {
+      const rom = freshRom(name)
+      let peak = 0
+      for (let id = 0; id < 201; id++) {
+        const site = resolveHandlerSite(rom, id)
+        if (!site) continue
+        const r = walkHandler(rom, site.at, { watch: WATCHED_ENTRIES, probeBudget: 1e9 })
+        peak = Math.max(peak, r.probePeak)
+      }
+      peaks[name] = peak
+    }
+    // Measured 1424-1473 on seven carts (one run, one machine); the default
+    // keeps at least 2x over the worst.
+    // Empty-list tripwire: no carts measured would pass the loop below.
+    expect(Object.keys(peaks).length).toBeGreaterThan(0)
+    for (const [name, peak] of Object.entries(peaks)) {
+      expect(peak, name).toBeGreaterThan(0)
+      expect(peak * 2, name).toBeLessThanOrEqual(DEFAULT_PROBE_BUDGET)
     }
   })
 
